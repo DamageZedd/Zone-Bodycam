@@ -595,25 +595,23 @@ end
 -- Recording timer: real seconds the camera has been running in this playthrough, saved with the game
 ---------------------------------------------------------------------------------------------------
 
-local rec = { secs = nil, last_t = nil }    -- secs: nil until loaded or seeded
-
-local function read_zone_time()
-	return utils_obj.time_spent_in_zone(1) / level.get_time_factor()
-end
-
--- saves made before the timer existed start from the time spent in the Zone, like the run timer mods
-local function rec_seed()
-	if not (utils_obj and utils_obj.time_spent_in_zone and level and level.get_time_factor) then return 0 end
-	local ok, secs = pcall(read_zone_time)
-	if ok and finite(secs) and secs > 0 then return secs end
-	return 0
-end
+local rec = { secs = nil, last_t = nil }    -- secs: nil until loaded or started
 
 -- stored on the actor like the run timer mods: per playthrough, kept through saves and level changes
 local REC_VAR = "zbc_rec_secs"
 local rec_str_s, rec_str
 
-local function rec_tick()
+-- Where the timer starts: the saved seconds, else 0. A playthrough without the saved value starts fresh.
+-- It used to start from the game time since the A-Life start date (utils_obj.time_spent_in_zone), but
+-- that is not 0 on a new game: GAMMA starts the clock away from the start date, and Real Time Zone puts
+-- it on the wall clock at a 1:1 time factor, so a new game began at about 16 h.
+function rec_start_secs(stored)
+	local v = tonumber(stored)
+	if v and finite(v) and v >= 0 then return v, false end
+	return 0, true
+end
+
+function rec_tick()
 	local actor = db.actor
 	if not actor then return end
 	local now = time_global()
@@ -621,13 +619,7 @@ local function rec_tick()
 	rec.last_t = now
 	local seeded = false
 	if not rec.secs then
-		local v = load_var and tonumber(load_var(actor, REC_VAR))
-		if v and v >= 0 then
-			rec.secs = v
-		else
-			rec.secs = rec_seed()
-			seeded = true
-		end
+		rec.secs, seeded = rec_start_secs(load_var and load_var(actor, REC_VAR))
 	end
 	local before = floor(rec.secs)
 	if last then
