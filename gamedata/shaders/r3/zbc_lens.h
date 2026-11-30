@@ -1067,10 +1067,11 @@ float3 zbc_lens_sample(Texture2D tex, float2 uv, out float2 out_src)
 		}
 
 		col = c_g;
-		[branch] if (ca > 0.0001)
+		float2 o   = n * (0.036 * ca * rn * sqrt(rn) * r) / asp;             // uv
+		float2 o_px = o * screen_res.xy;
+		[branch] if (ca > 0.0001 && dot(o_px, o_px) > 0.04)                  // under 0.2 px: invisible, no taps
 		{
-			float2 o   = n * (0.036 * ca * rn * sqrt(rn) * r) / asp;         // uv
-			float3 p1  = tex.SampleLevel(smp_rtlinear, src + o, 0).rgb;
+			float3 p1= tex.SampleLevel(smp_rtlinear, src + o, 0).rgb;
 			float3 p05 = tex.SampleLevel(smp_rtlinear, src + 0.5 * o, 0).rgb;
 			float3 m05 = tex.SampleLevel(smp_rtlinear, src - 0.5 * o, 0).rgb;
 			float3 m1  = tex.SampleLevel(smp_rtlinear, src - o, 0).rgb;
