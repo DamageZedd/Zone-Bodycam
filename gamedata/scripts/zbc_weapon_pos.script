@@ -280,11 +280,24 @@ end
 
 local function make_writable()
 	if ini_writable then return true end
+	-- Never let ~CInifile() flush the merged DLTX system.ltx back to disk on exit:
+	-- without save_at_end(false), clearing readonly dumps the entire in-memory INI over system.ltx.
+	local ok0 = pcall(ini_sys.save_at_end, ini_sys, false)
 	local ok1 = pcall(ini_sys.set_readonly, ini_sys, false)
 	local ok2 = pcall(ini_sys.set_override_names, ini_sys, true)
-	ini_writable = ok1 and ok2
-	if not ini_writable then printf("! [zbc_weapon_pos] system ini is not writable, weapon position off") end
+	ini_writable = ok0 and ok1 and ok2
+	if not ini_writable then
+		pcall(ini_sys.set_readonly, ini_sys, true)
+		printf("! [zbc_weapon_pos] system ini is not writable, weapon position off")
+	end
 	return ini_writable
+end
+
+local function seal_ini()
+	if not ini_writable then return end
+	pcall(ini_sys.save_at_end, ini_sys, false)
+	pcall(ini_sys.set_readonly, ini_sys, true)
+	ini_writable = false
 end
 
 -- Puts a hud section of the system ini into state `key`. True when the ini now holds it.
@@ -292,14 +305,19 @@ local function write_ini(hud, on, key)
 	if ini_state[hud] == key then return true end
 	if not make_writable() then return false end
 	local lines = ini_lines(ltx_read, hud, cfg, on)
-	if not lines then return false end
+	if not lines then
+		seal_ini()
+		return false
+	end
 	for _, l in ipairs(lines) do
 		local ok = pcall(ini_sys.w_string, ini_sys, hud, l[1], l[2], "")
 		if not ok then
+			seal_ini()
 			printf("! [zbc_weapon_pos] cannot write [%s] %s", hud, l[1])
 			return false
 		end
 	end
+	seal_ini()
 	ini_state[hud] = key
 	return true
 end
@@ -334,6 +352,7 @@ local function restore_memory()
 	for hud, key in pairs(ini_state) do
 		if key ~= "orig" then write_ini(hud, false, "orig") end
 	end
+	seal_ini()
 	obj_state = {}
 end
 

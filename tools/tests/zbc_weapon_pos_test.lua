@@ -35,7 +35,7 @@ end
 -- override names is on, and only touch the named section.
 local function make_ini(sections, opts)
 	opts = opts or {}
-	local ini = { readonly = true, override = false, writes = 0 }
+	local ini = { readonly = true, override = false, save_on_exit = true, writes = 0 }
 	local function lookup(sec, key)
 		local s = sections[sec]
 		while s do
@@ -49,6 +49,9 @@ local function make_ini(sections, opts)
 	function ini:r_string_ex(sec, key) return lookup(sec, key) end
 	function ini:section_exist(sec) return sections[sec] ~= nil end
 	if not opts.no_write then
+		if not opts.no_save_at_end then
+			function ini:save_at_end(b) self.save_on_exit = b end
+		end
 		function ini:set_readonly(b) self.readonly = b end
 		function ini:set_override_names(b) self.override = b end
 		function ini:w_string(sec, key, val, comment)
@@ -285,7 +288,8 @@ do
 	local g = make_game({})
 	local ak = g.weapons.ak
 	g.callbacks.actor_on_first_update()
-	check(g.ini.readonly == false and g.ini.override == true, "system ini made writable once")
+	check(g.ini.save_on_exit == false and g.ini.readonly == true and g.ini.override == true,
+		"system ini disables save_at_end and re-seals read-only after writes")
 	check(#g.rebuilds == 1 and g.rebuilds[1] == "wpn_ak74", "held weapon's HUD data rebuilt right away")
 	check(vnear(g.wp.parse_vec(ak.hud_base), { -0.068, -0.05, 0 }),
 		"held AK now uses the chest-cam base (no restart needed)")
@@ -346,6 +350,14 @@ do
 	check(g.sections.wpn_ak74_hud.base_hud_offset_pos_16x9 == "0, 0, 0"
 		and g.sections.wpn_pm_hud.base_hud_offset_pos_16x9 == "-0.00276, -0.015875, 0.023615",
 		"net destroy puts every touched section back to its original")
+	check(g.ini.save_on_exit == false and g.ini.readonly == true,
+		"net destroy leaves system ini non-saving and read-only so ~CInifile never dumps system.ltx")
+
+	-- regression: if save_at_end is unavailable, refuse to leave system ini writable
+	local g_nosave = make_game({ no_save_at_end = true })
+	g_nosave.callbacks.actor_on_first_update()
+	check(g_nosave.ini.readonly == true and g_nosave.ini.writes == 0,
+		"missing save_at_end refuses writes and keeps system ini read-only")
 
 	-- a reload of scripts after that (new Lua state, same ini): markers still give the originals
 	local g2_wp = load_wp(g.env)

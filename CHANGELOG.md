@@ -25,6 +25,7 @@
   - The camera's recorded lines (480 / 1080 / 1080 / 1440 / 2160) and the swing envelope reach the shader on the `zbc_ir` lane (z, w). The lens takes 2 more texture taps (11 in total). Test: `tools/tests/zbc_fx_quality_test.lua`.
 
 ### Fixed
+- **Weapon reposition no longer overwrites `system.ltx` on game exit** (`zbc_weapon_pos.script`): the memory backend now calls `ini_sys:save_at_end(false)` before clearing read-only and re-seals `ini_sys:set_readonly(true)` after every write and on shutdown, preventing `~CInifile()` from dumping the merged DLTX `system.ltx` onto disk and causing `[DLTX] Duplicate section` startup crashes on the next launch. Test: `tools/tests/zbc_weapon_pos_test.lua`.
 - **Recording timer starts at 00:00:00 on a new game** (`zbc_bodycam.script`): a playthrough without a saved timer no longer starts from the game time since the A-Life start date, which is not 0 on a GAMMA new game (with Real Time Zone it is the wall-clock hour, so a new game showed about 16 h). Loaded saves continue from their saved seconds; saves from before v1.0.1 now start at 0. Test: `tools/tests/zbc_rec_timer_new_game_test.lua`.
 
 ## v1.5.0 - 2026-11-26
