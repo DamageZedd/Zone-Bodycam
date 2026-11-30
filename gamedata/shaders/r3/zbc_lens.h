@@ -19,7 +19,7 @@ uniform float4 bus_zbc_faces;    // x: number of faces in use (0..64), y/z: pack
 
 // Camera effects (scripts\zbc_fx.script), independent of the lens.
 uniform float4 bus_zbc_glitch;   // x: interference 0..1 (with its swells)  y: spikes and hit bursts 0..1  z: time of death (timers.x clock, 0 alive)  w: seconds since death on the real clock
-uniform float4 bus_zbc_ir;       // x: low-light (infrared) mix 0..1  y: auto-exposure gain (0 = off, 1 = neutral)  z: unused
+uniform float4 bus_zbc_ir;       // x: low-light (infrared) mix 0..1  y: auto-exposure gain (0 = off, 1 = neutral)  z: lines the camera records (480..2160, 0 = Body 4's 1440)  w: camera swing envelope 0..1 (zbc_fx.compression_env)
 uniform float4 bus_zbc_dirt;     // x..w: hit times of up to 4 blood splatters on the lens (timers.x clock, 0 empty)
 uniform float4 bus_zbc_blood;    // x..w: how far each splatter's drips have run (1 at ~14 s, up to 3)
 
@@ -193,6 +193,13 @@ float zbc_glitch_amount()
 //------------------------------------------------------------------------------------------------
 
 float zbc_mb_px() { return max(floor(16.0 * screen_res.y / 1080.0 + 0.5), 8.0); }
+
+// Screen pixels per pixel the camera records: Body 1 (480p) on a 1080p screen 2.25, Body 4 (1440p) 0.75.
+// Grain, sharpening and the compression blocks are sized in the camera's own pixels.
+float zbc_tier_px() { return screen_res.y / ((bus_zbc_ir.z > 1.0) ? bus_zbc_ir.z : 1440.0); }
+
+// How fast the camera swings right now, smoothed (0 still .. 1): the encoder starves moving blocks.
+float zbc_comp_swing() { return saturate(bus_zbc_ir.w); }
 
 struct zbc_cell
 {
@@ -1009,13 +1016,23 @@ float zbc_valid_src(float2 src)
 
 float zbc_valid(float2 uv) { return zbc_valid_src(zbc_warp(uv)); }
 
-// Lens tap: warp, 5-tap center unsharp + wide-angle peripheral softness + 2-tap (.r/.b) radial CA (7 taps max).
+// The scene's fine detail at this pixel (luma of the lens tap minus its 4-tap low-pass), kept for the
+// compression in zbc_sensor_pass, which drops the part of it the encoder can't afford.
+static float zbc_lens_detail = 0.0;
+
+// Lens tap (9 taps max):
+//   - 4 neighbour taps on the lens's own axes (tangential and radial): in the centre they are the
+//     camera's in-camera sharpening (radius = one recorded pixel, so Body 1 has wide halos), toward the
+//     edge they stretch into the wide-angle lens's tangential smear;
+//   - lateral chromatic aberration, aspect-correct and growing with the radius (clean centre), as a
+//     4-tap spectrum (R at +o, +o/2; G around 0; B at -o/2, -o) so edges get a colour fringe, not ghosts.
 float3 zbc_lens_sample(Texture2D tex, float2 uv, out float2 out_src)
 {
 	float  k   = ZBC_INTENSITY;
 	float2 asp = zbc_aspect();
 	float2 src = zbc_warp(uv);
 	out_src    = src;
+	zbc_lens_detail = 0.0;
 	float3 col = float3(0.0, 0.0, 0.0);
 	bool   hit = zbc_face_snap(src);
 	[branch] if (hit)   // a face: one flat tap per mosaic block, no sharpening or fringing
@@ -1026,75 +1043,112 @@ float3 zbc_lens_sample(Texture2D tex, float2 uv, out float2 out_src)
 	{
 		float  ca  = bus_zbc_lens.y * k;
 		float  sh  = saturate(bus_zbc_extra.y) * k;
+		float  res = screen_res.y / 1080.0;
 
-		float2 p_rad     = (uv - 0.5) * asp;
-		float  r2_norm   = saturate(dot(p_rad, p_rad) / max(0.25 * (asp.x * asp.x + 1.0), 0.25));
-		float  edge_soft = saturate(bus_zbc_lens.w) * k * r2_norm * 0.60;
-		float2 px_step   = screen_res.zw * (1.0 + 1.4 * edge_soft);
+		float2 rv  = (src - 0.5) * asp;                                  // from the lens centre, screen heights
+		float  r   = length(rv);
+		float2 n   = (r > 1e-5) ? rv / r : float2(1.0, 0.0);             // radial
+		float2 t   = float2(-n.y, n.x);                                  // tangential
+		float  rn  = saturate(r / (0.5 * length(float2(asp.x, 1.0))));   // 0 centre .. 1 corner
+		float  es  = saturate(bus_zbc_lens.w) * k * smoothstep(0.3, 1.0, rn);
+		float  shp = max(zbc_tier_px(), 0.75) * res;                     // sharpening radius, px
+		float2 l_t = t * ((shp + es * 9.0 * res) * screen_res.zw);
+		float2 l_r = n * ((shp + es * 2.5 * res) * screen_res.zw);
 
 		float3 c_g   = tex.SampleLevel(smp_rtlinear, src, 0).rgb;
 		float3 avg   = c_g;
-		float  d_lum = 0.0;
-		[branch] if (sh > 0.0001 || edge_soft > 0.0001)
+		float3 smear = c_g;
+		[branch] if (sh > 0.0001 || es > 0.0001)
 		{
-			float3 n = tex.SampleLevel(smp_rtlinear, src + float2(px_step.x, 0.0), 0).rgb
-			         + tex.SampleLevel(smp_rtlinear, src - float2(px_step.x, 0.0), 0).rgb
-			         + tex.SampleLevel(smp_rtlinear, src + float2(0.0, px_step.y), 0).rgb
-			         + tex.SampleLevel(smp_rtlinear, src - float2(0.0, px_step.y), 0).rgb;
-			avg   = n * 0.25;
-			d_lum = dot(c_g - avg, float3(0.2126, 0.7152, 0.0722));
+			float3 a = tex.SampleLevel(smp_rtlinear, src + l_t, 0).rgb + tex.SampleLevel(smp_rtlinear, src - l_t, 0).rgb;
+			float3 b = tex.SampleLevel(smp_rtlinear, src + l_r, 0).rgb + tex.SampleLevel(smp_rtlinear, src - l_r, 0).rgb;
+			avg   = (a + b) * 0.25;
+			smear = a * 0.35 + b * 0.15;
 		}
 
 		col = c_g;
 		[branch] if (ca > 0.0001)
 		{
-			float2 o = (src - 0.5) * (0.012 * ca);
-			col.r = tex.SampleLevel(smp_rtlinear, src + o, 0).r;
-			col.b = tex.SampleLevel(smp_rtlinear, src - o, 0).b;
+			float2 o   = n * (0.036 * ca * rn * sqrt(rn) * r) / asp;         // uv
+			float3 p1  = tex.SampleLevel(smp_rtlinear, src + o, 0).rgb;
+			float3 p05 = tex.SampleLevel(smp_rtlinear, src + 0.5 * o, 0).rgb;
+			float3 m05 = tex.SampleLevel(smp_rtlinear, src - 0.5 * o, 0).rgb;
+			float3 m1  = tex.SampleLevel(smp_rtlinear, src - o, 0).rgb;
+			col = float3(p1.r * 0.6 + p05.r * 0.4,
+			             p05.g * 0.25 + c_g.g * 0.5 + m05.g * 0.25,
+			             m1.b * 0.6 + m05.b * 0.4);
 		}
 
-		float sh_eff = sh * (1.0 - 0.65 * edge_soft);
-		col += clamp(d_lum, -0.08, 0.08) * (sh_eff * 1.6);
-		col  = lerp(col, avg, edge_soft);
+		float d_lum = dot(c_g - avg, float3(0.2126, 0.7152, 0.0722));
+		col += clamp(d_lum, -0.11, 0.11) * (sh * (1.0 - es) * 2.07);
+		col  = lerp(col, smear, es * 0.85);
+		zbc_lens_detail = dot(col - avg, float3(0.2126, 0.7152, 0.0722));
 	}
 	return max(col, 0.0);
 }
 
+// The second tap of postprocess (s_base1): the picture is the average of both, so is its detail.
 float3 zbc_lens_sample(Texture2D tex, float2 uv)
 {
+	float  d0 = zbc_lens_detail;
 	float2 src;
-	return zbc_lens_sample(tex, uv, src);
+	float3 c  = zbc_lens_sample(tex, uv, src);
+	zbc_lens_detail = 0.5 * (d0 + zbc_lens_detail);
+	return c;
 }
 
 // Modern-gritty Axon CMOS sensor pass (before engine colormap/gamma):
-// digital compression crispness, highlight blowout/auto-exposure punch, and CMOS color grade.
+// block-local H.264 compression, highlight blowout/auto-exposure punch, and CMOS color grade.
 // Screen derivatives ddx_c / ddy_c are passed in from unconditional flow control for quad safety.
-float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c)
+// scene_k: how much of the scene shows here (vignette x auto-exposure gain), to scale zbc_lens_detail.
+float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c, float scene_k)
 {
 	float k  = ZBC_INTENSITY;
 	float hb = saturate(bus_zbc_sensor.x) * k;
 	float dc = saturate(bus_zbc_sensor.y) * k;
 	float sg = saturate(bus_zbc_sensor.w) * k;
 
-	// 1. Subtle 4:2:0 chroma subsampling + 8x8 macroblock luma micro-quantization (never blurry)
+	// 1. Compression, block by block like the encoder (no frame-wide posterize, which banded gradients):
+	//    - 4:2:0 chroma subsampling;
+	//    - each macroblock (16 recorded pixels) drops the fine scene detail below its quantizer's dead
+	//      zone: most in flat, dark and moving blocks, the camera tier's level and its smooth swing boost
+	//      (zbc_fx.compression_env) setting how much; strong detail survives;
+	//    - a faint DC step per block in flat gradients, new once per 1 s GOP and crossfaded over 0.25 s;
+	//    - faint mosquito ringing next to strong edges.
+	//    Only the scene's own detail is touched (zbc_lens_detail), so the OSD, blood and the other
+	//    effects keep their edges.
 	[branch] if (dc > 0.001)
 	{
+		float3 lw    = float3(0.2126, 0.7152, 0.0722);
 		float2 px    = floor(uv * screen_res.xy);
 		float2 odd   = step(0.5, frac(px * 0.5));
 		float3 c_2x2 = c + (0.5 - odd.x) * ddx_c + (0.5 - odd.y) * ddy_c;
-		float  y0    = dot(c,     float3(0.2126, 0.7152, 0.0722));
-		float  y2    = dot(c_2x2, float3(0.2126, 0.7152, 0.0722));
-		float3 ch    = lerp(c - y0.xxx, c_2x2 - y2.xxx, 0.55 * dc);
+		float  y0    = dot(c,     lw);
+		float  y2    = dot(c_2x2, lw);
+		float3 ch    = lerp(c - y0.xxx, c_2x2 - y2.xxx, 0.6 * dc);
 
-		float2 blk   = floor(px / 8.0);
-		float  bn    = (zbc_hash13(float3(blk, zbc_tstep(12.0))) - 0.5) * 0.014 * dc
-		             * smoothstep(0.01, 0.08, y0) * (1.0 - saturate(y0 * 1.1));
-		float  steps = lerp(255.0, 72.0, dc);
-		float  yq    = floor(y0 * steps + 0.5) / steps;
-		float  y_out = lerp(y0, yq, 0.22 * dc) + bn;
-		// shadow blocking: a steady amount for the compression level (the camera tier's baseline, built up
-		// and released smoothly by zbc_fx.compression_env while the camera turns); never reset per keyframe
-		y_out        = zbc_shadow_blocks(y_out, uv, dc * 0.7);
+		float  mb    = 16.0 * zbc_tier_px();
+		float2 blk   = floor(px / mb);
+		float  tg    = zbc_time();
+		float  gi    = floor(tg);
+		float  gf    = smoothstep(0.0, 0.25, tg - gi);
+		float  q     = lerp(zbc_hash13(float3(blk, gi - 1.0)), zbc_hash13(float3(blk, gi)), gf);   // block quantizer jitter
+		float  grad  = abs(dot(ddx_c, lw)) + abs(dot(ddy_c, lw));
+		float  flat  = 1.0 - smoothstep(0.01, 0.08, grad);
+		float  dark  = 1.0 - smoothstep(0.05, 0.35, y0);
+		float  tau   = (0.006 + 0.03 * dc * (0.6 + 0.8 * q)) * (0.7 + 0.6 * dark + 0.8 * zbc_comp_swing());
+		float  det   = zbc_lens_detail * scene_k;
+		float  keep  = smoothstep(0.4, 1.6, abs(det) / tau);
+		float  lose  = saturate(dc * 1.3 * (0.35 + 0.65 * flat));
+		float  y_out = y0 - det * lose * (1.0 - keep);
+
+		float  d0    = zbc_hash13(float3(blk + 0.5, gi - 1.0)) - 0.5;
+		float  d1    = zbc_hash13(float3(blk + 0.5, gi)) - 0.5;
+		y_out       += lerp(d0, d1, gf) * 0.014 * dc * flat * smoothstep(0.02, 0.1, y0) * (1.0 - saturate(y0 * 1.1));
+
+		float2 x8    = floor(frac(px / max(mb * 0.5, 4.0)) * 8.0);
+		float  ring  = cos(3.14159 * (2.0 * x8.x + 1.0) * (5.0 / 16.0)) * cos(3.14159 * (2.0 * x8.y + 1.0) * (3.0 / 16.0));
+		y_out       += ring * 0.018 * dc * smoothstep(0.08, 0.3, grad) * (0.5 + q);
 		c = max(y_out.xxx + ch, 0.0);
 	}
 
@@ -1126,10 +1180,31 @@ float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c)
 	return max(c, 0.0);
 }
 
-// Shadow-weighted 30 Hz CMOS sensor grain (luma + subtle RGGB chroma), keeping bright sky clean
-// and pure-black bezel (scene_vis == 0 && osd_mask == 0) noiseless while letting OSD carry grain.
+// Smooth value noise on a cell grid (cell in screen pixels) that is new every frame (fr).
+float zbc_vnoise_t(float2 px, float cell, float fr)
+{
+	float2 p = px / cell;
+	float2 i = floor(p);
+	float2 f = frac(p);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = zbc_hash13(float3(i, fr));
+	float b = zbc_hash13(float3(i + float2(1.0, 0.0), fr));
+	float c = zbc_hash13(float3(i + float2(0.0, 1.0), fr));
+	float d = zbc_hash13(float3(i + float2(1.0, 1.0), fr));
+	return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// 30 Hz CMOS sensor noise, as the camera records it:
+//   - clumps the size of the camera's own pixels (Body 1's 480p is coarse, Body 4/5 fine);
+//   - amount from the auto-exposure gain (sqrt) and the signal: shot noise (sqrt of the light) plus a
+//     read-noise floor, through the gamma, so it sits in the dark mid-tones, stays low in daylight,
+//     and the codec crushes it in near-black;
+//   - chroma noise at half resolution (Bayer demosaic);
+//   - demosaic false colour: colour sparkle on fine, bright-ish detail (gravel, snow, wire).
+// The pure-black bezel (scene_vis == 0 && osd_mask == 0) stays clean; the OSD carries some noise.
+// ddx_c / ddy_c: the picture's screen derivatives (from unconditional flow in postprocess).
 // Only used in postprocess pass; HUD-layer mode uses zbc_ring.ps.
-float3 zbc_grain(float3 c, float2 uv, float osd_mask, float scene_vis)
+float3 zbc_grain(float3 c, float2 uv, float osd_mask, float scene_vis, float3 ddx_c, float3 ddy_c)
 {
 	float lift_w = saturate(scene_vis + osd_mask);
 	if (lift_w <= 0.0001)
@@ -1138,30 +1213,47 @@ float3 zbc_grain(float3 c, float2 uv, float osd_mask, float scene_vis)
 	float g = saturate(saturate(bus_zbc_extra.z) * (1.0 + 1.5 * saturate(bus_zbc_ir.x))) * ZBC_INTENSITY;   // infrared: noisier
 	[branch] if (g >= 0.001)
 	{
+		float3 lw    = float3(0.2126, 0.7152, 0.0722);
 		float2 px    = floor(uv * screen_res.xy);
-		float3 h3    = zbc_hash33(float3(px, zbc_tstep(30.0))) - 0.5;   // new noise every frame, not a shifted copy
-		float  nl    = h3.x;
-		float  nc_r  = h3.y;
-		float  nc_b  = h3.z;
-		float3 grain = nl.xxx + float3(nc_r, -0.5 * (nc_r + nc_b), nc_b) * 0.35;
+		float  fr    = zbc_tstep(30.0);
+		float  cell  = max(zbc_tier_px() * 1.1, 1.0);
+		float  wl    = saturate(1.6 - cell * 0.5);                      // ~1 px clumps: plain pixel noise
+		float  nl    = (zbc_vnoise_t(px, cell, fr) - 0.5) * 1.7 * (1.0 - wl)
+		             + (zbc_hash13(float3(px, fr + 0.31)) - 0.5) * wl;
+		float  ncr   = zbc_vnoise_t(px, cell * 2.0, fr + 3.7) - 0.5;
+		float  ncb   = zbc_vnoise_t(px, cell * 2.0, fr + 7.9) - 0.5;
 
-		float  luma     = dot(c, float3(0.2126, 0.7152, 0.0722));
-		float  inv_l    = 1.0 - saturate(luma);
-		// inv_l * sqrt(inv_l) = inv_l^1.5 without pow(0, 1.5) NaN risk
-		float  shadow_w = max(0.08 + 0.92 * inv_l * sqrt(max(inv_l, 0.0)), 0.42 * saturate(osd_mask));
-		float  amp      = g * shadow_w;
+		float  y     = saturate(dot(c, lw));
+		float  lin   = pow(max(y, 0.001), 2.2);
+		float  dydl  = (1.0 / 2.2) * pow(max(lin, 0.002), -0.5454);     // display / linear slope
+		float  gain  = (bus_zbc_ir.y > 0.01) ? bus_zbc_ir.y : 1.0;
+		float  sig   = sqrt(max(gain, 0.2)) * (0.0012 + 0.010 * sqrt(lin)) * dydl;
+		sig          = min(sig, 0.09) * smoothstep(0.006, 0.06, y);
+		float  amp   = g * 4.2 * max(sig * lift_w, 0.012 * saturate(osd_mask));
 
-		c = max(c * (1.0 + grain * (amp * 0.22)) + grain * (amp * 0.022 * inv_l * lift_w), 0.0);
+		c += nl * amp + float3(ncr, -0.5 * (ncr + ncb), ncb) * (amp * 1.1);
+
+		float  grad  = abs(dot(ddx_c, lw)) + abs(dot(ddy_c, lw));
+		float  sp    = smoothstep(0.03, 0.14, grad) * smoothstep(0.12, 0.45, y) * saturate(g * 2.0) * saturate(scene_vis);
+		[branch] if (sp > 0.001)
+		{
+			float3 hc = zbc_hash33(float3(px, fr + 0.77)) - 0.5;
+			c += float3(hc.x, -0.6 * (hc.x + hc.y), hc.y) * (0.22 * sp);
+		}
+		c = max(c, 0.0);
 	}
 	return c;
 }
 
+float3 zbc_grain(float3 c, float2 uv, float osd_mask, float scene_vis) { return zbc_grain(c, uv, osd_mask, scene_vis, 0.0, 0.0); }
 float3 zbc_grain(float3 c, float2 uv, float osd_mask) { return zbc_grain(c, uv, osd_mask, 1.0); }
 float3 zbc_grain(float3 c, float2 uv) { return zbc_grain(c, uv, 0.0, 1.0); }
 
 // Decoupled motion-reactive lens housing, optical vignette, and asymmetric chest-rig occlusion.
-// Returns how much of the picture shows: 1 = clear, 0 = pure black.
-float zbc_render(float2 uv)
+// Returns how much of the picture shows per colour channel: 1 = clear, 0 = pure black. The housing rim
+// is cut a little wider for red and narrower for blue (the lens's lateral colour at the edge of the
+// image circle), so a thin fringe shows where the picture ends: the picture's own colour, no tint.
+float3 zbc_render3(float2 uv)
 {
 	float  k      = ZBC_INTENSITY;
 	float2 asp    = zbc_aspect();
@@ -1202,21 +1294,29 @@ float zbc_render(float2 uv)
 		}
 	}
 
-	// 4. Rounded housing bezel first: early out on dead-black corners before optical cos() / occlusion
-	float tighten = saturate(bus_zbc_vig.z) * k;
-	float R_base  = max(abs(bus_zbc_edge.x), 0.05);
-	float R_eff   = max(R_base * (1.0 - 0.05 * tighten), 0.10);
-	float b       = max(bus_zbc_edge.y, 0.001);
-	float housing = (bus_zbc_edge.x < 0.0) ? 1.0 : 1.0 - smoothstep(R_eff - b, R_eff, r);   // < 0: housing off
-	if (housing <= 0.0001)
-		return 0.0;
+	// 4. Rounded housing bezel first: early out on dead-black corners before optical cos() / occlusion.
+	//    Soft mechanical shoulder (smoothstep of a smoothstep), split per channel by the aberration.
+	float  tighten = saturate(bus_zbc_vig.z) * k;
+	float  R_base  = max(abs(bus_zbc_edge.x), 0.05);
+	float  R_eff   = max(R_base * (1.0 - 0.05 * tighten), 0.10);
+	float  b       = max(bus_zbc_edge.y, 0.001) * 1.15;
+	float3 housing = float3(1.0, 1.0, 1.0);
+	if (bus_zbc_edge.x >= 0.0)                                               // < 0: housing off
+	{
+		float  dr = 0.03 * (0.5 + 2.0 * saturate(bus_zbc_lens.y)) * k;
+		float3 x  = saturate((r - (R_eff * float3(1.0 + dr, 1.0, 1.0 - dr) - b)) / b);
+		housing   = 1.0 - x * x * (3.0 - 2.0 * x);
+		housing   = housing * housing * (3.0 - 2.0 * housing);
+		if (housing.r <= 0.0001)
+			return float3(0.0, 0.0, 0.0);
+	}
 
-	// 5. Smooth optical vignette + dynamic tightening
+	// 5. Natural cos^4 optical falloff + dynamic tightening
 	float vig_str  = saturate(bus_zbc_edge.z + 0.14 * tighten);
 	float t        = saturate(r / max(R_eff, 0.25));
-	float c_opt    = cos(t * 1.12);
-	float cos_fall = c_opt * c_opt;
-	float optical  = lerp(1.0, cos_fall, vig_str * 0.85);
+	float c_opt    = cos(t * 0.8);
+	c_opt         *= c_opt;
+	float optical  = lerp(1.0, c_opt * c_opt, vig_str * 0.9);
 
 	// 5. Asymmetric chest-rig / shoulder / chin occlusion in rolled screen space
 	float2 occ_dir = bus_zbc_vig_occ.xy * k;
@@ -1236,13 +1336,16 @@ float zbc_render(float2 uv)
 		occ_vis = 1.0 - saturate(occ_str * (0.58 * soft_sh + 0.38 * hard_sh));
 	}
 
-	return saturate(housing * optical * occ_vis);
+	return saturate(housing * (optical * occ_vis));
 }
+
+// Single coverage (green channel: the nominal rim), for the HUD-layer housing and the black masks.
+float zbc_render(float2 uv) { return zbc_render3(uv).g; }
 
 // Neutral black vignette / housing edge (no blue tint artifact)
 float3 zbc_vignette(float3 image, float2 uv)
 {
-	float rp = lerp(1.0, zbc_render(uv), saturate(bus_zbc_motion.x * 4.0));
+	float3 rp = lerp(1.0, zbc_render3(uv), saturate(bus_zbc_motion.x * 4.0));
 	return image * rp;
 }
 

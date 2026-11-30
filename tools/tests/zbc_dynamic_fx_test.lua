@@ -61,7 +61,7 @@ end
 check(lens:find("zbc_death_block%(") ~= nil, "signal lost dies block by block")
 -- face pixelation survives: no texture taps besides the snapped ones in the lens/plain samplers
 local _, taps = lens:gsub("SampleLevel", "")
-check(taps == 9, "zbc_lens.h texture taps unchanged (" .. taps .. "), all behind zbc_face_snap")
+check(taps == 11, "zbc_lens.h texture taps unchanged (" .. taps .. "), all behind zbc_face_snap")
 for _, path in ipairs({ "gamedata/shaders/r3/postprocess.ps", "gamedata/shaders/r3/postprocess_cm.ps" }) do
 	local s = read(path)
 	check(not s:find("SampleLevel"), path .. ": no extra taps (the analog colour split is gone)")

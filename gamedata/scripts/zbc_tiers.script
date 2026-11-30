@@ -25,6 +25,8 @@ REFERENCE_TIER = 4
 -- off: MCM keys a camera does not have (booleans forced false; review_key forced to 0 = no key).
 -- scale: multipliers on MCM values. cap: upper limits on MCM values.
 -- decode: identification speed. dark_grain: extra grain share in the dark (0.35 = 35% more).
+-- lines: the vertical resolution the camera records; the shader sizes its grain, sharpening halo and
+-- compression blocks in the camera's own pixels (sensor_lines; no tier: 0, the shader uses Body 4's 1440).
 -- zoom: lens zoom against Body 4 (its 160 deg over the camera's field of view), applied on top of the
 -- zoom the lens ends up with (zbc_bodycam.lens_zoom), so the ratio holds whatever the MCM lens settings.
 -- Real basis per key:
@@ -45,29 +47,29 @@ PROFILES = {
 		scale = { grain = 1.8, compression = 2.4, sharpen = 0.33, edge_soft_blur = 2.2, aberration = 1.6,
 			rolling_shutter = 1.6, highlight_blowout = 1.6 },
 		cap = {},
-		decode = 0, dark_grain = 0.35, zoom = 160 / 130,
+		decode = 0, dark_grain = 0.35, zoom = 160 / 130, lines = 480,
 	},
 	[2] = {
 		off = { gps_line = true, event_log = true, allies = true, allies_companion_edge = true, allies_pip = true },
 		scale = { grain = 1.4, compression = 1.4, sharpen = 0.75, edge_soft_blur = 1.3, aberration = 1.3,
 			rolling_shutter = 1.35, highlight_blowout = 1.35 },
 		cap = {},
-		decode = 0, dark_grain = 0.35, zoom = 160 / 143,
+		decode = 0, dark_grain = 0.35, zoom = 160 / 143, lines = 1080,
 	},
 	[3] = {
 		off = { allies_mutants = true, allies_pip = true },
 		scale = { grain = 1.15, compression = 1.3, sharpen = 0.75, edge_soft_blur = 1.3, aberration = 1.1,
 			rolling_shutter = 1.1, highlight_blowout = 1.15 },
 		cap = {},
-		decode = 0.75, dark_grain = 0.15, zoom = 160 / 143,
+		decode = 0.75, dark_grain = 0.15, zoom = 160 / 143, lines = 1080,
 	},
-	[4] = { off = {}, scale = {}, cap = {}, decode = 1, dark_grain = 0 },
+	[4] = { off = {}, scale = {}, cap = {}, decode = 1, dark_grain = 0, lines = 1440 },
 	[5] = {
 		off = {},
 		scale = { grain = 0.7, compression = 0.7, sharpen = 1.5, edge_soft_blur = 0.7, aberration = 0.7,
 			rolling_shutter = 0.85, highlight_blowout = 0.7 },
 		cap = {},
-		decode = 1.5, dark_grain = -0.20,
+		decode = 1.5, dark_grain = -0.20, lines = 2160,
 	},
 }
 
@@ -92,7 +94,7 @@ end
 
 -- Fills `out` (or a new table) with the settings the camera actually uses: `user` (the MCM values,
 -- already clamped) with the tier applied. clamps: { key = { lo, hi } } (zbc_bodycam's MCM ranges).
--- Always sets the derived keys allies_decode_mult, allies_pip, dark_grain and zoom_mult.
+-- Always sets the derived keys allies_decode_mult, allies_pip, dark_grain, zoom_mult and sensor_lines.
 function apply(user, tier, clamps, out)
 	out = out or {}
 	for k in pairs(out) do
@@ -103,6 +105,7 @@ function apply(user, tier, clamps, out)
 	out.allies_decode_mult = 1
 	out.dark_grain = 0
 	out.zoom_mult = 1
+	out.sensor_lines = 0
 	local p = PROFILES[valid_tier(tier) or 0]
 	if not p then return out end
 
@@ -129,6 +132,7 @@ function apply(user, tier, clamps, out)
 	out.allies_decode_mult = p.decode
 	out.dark_grain = p.dark_grain
 	out.zoom_mult = p.zoom or 1
+	out.sensor_lines = p.lines or 0
 	return out
 end
 

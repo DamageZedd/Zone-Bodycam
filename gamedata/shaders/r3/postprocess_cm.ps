@@ -77,9 +77,11 @@ float4 main( p_postpr I ) : SV_Target
 	[branch] if (ZBC_ACTIVE)
 	{
 		scene_vis = zbc_valid_src(src_0);
+		float3 vis3 = scene_vis.xxx;
 		if (bus_zbc_extra.w >= 0.5)
-			scene_vis *= lerp(1.0, zbc_render(I.Tex0), saturate(bus_zbc_motion.x * 4.0));
-		image_o *= scene_vis;
+			vis3 *= lerp(1.0, zbc_render3(I.Tex0), saturate(bus_zbc_motion.x * 4.0));   // per channel: colour fringe at the rim
+		scene_vis = vis3.g;
+		image_o *= vis3;
 	}
 	[branch] if (ZBC_FX || bus_zbc_ir.x > 0.001 || abs(bus_zbc_ir.y - 1.0) > 0.005)
 		image_o = zbc_fx_color(image_o, I.Tex0, fx_g, fx_rim, scene_vis);
@@ -93,7 +95,7 @@ float4 main( p_postpr I ) : SV_Target
 	float3	ddx_img	= ddx(image_o);
 	float3	ddy_img	= ddy(image_o);
 	[branch] if (ZBC_ACTIVE)
-		image_o = zbc_sensor_pass(image_o, I.Tex0, ddx_img, ddy_img);
+		image_o = zbc_sensor_pass(image_o, I.Tex0, ddx_img, ddy_img, scene_vis * ((bus_zbc_ir.y > 0.01) ? bus_zbc_ir.y : 1.0));
 
 	float	grad_i 	= dot		(image_o,(0.3333h).xxx);
 
@@ -111,7 +113,7 @@ float4 main( p_postpr I ) : SV_Target
 			image	= (image * I.Color + c_brightness * saturate(scene_vis + osd_mask))*2;		// mad
 
 	[branch] if (ZBC_ACTIVE && bus_zbc_extra.w >= 0.5)
-		image = zbc_grain(image, I.Tex0, osd_mask, scene_vis);
+		image = zbc_grain(image, I.Tex0, osd_mask, scene_vis, ddx_img, ddy_img);
 
 	// signal lost: after death the feed cuts to black with SIGNAL LOST and the last timestamp
 	[branch] if (bus_zbc_glitch.z > 0.0)

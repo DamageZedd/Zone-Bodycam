@@ -119,7 +119,7 @@ do
 	check(type(el) == "function" and el(0.68, true) == 0.68 and el(0.68, false) == -0.68,
 		"housing off sends the edge radius negative")
 	local lens = io.open("gamedata/shaders/r3/zbc_lens.h", "rb"):read("*a")
-	check(lens:find("(bus_zbc_edge.x < 0.0) ? 1.0", 1, true) and lens:find("abs(bus_zbc_edge.x)", 1, true),
+	check(lens:find("if (bus_zbc_edge.x >= 0.0)                                               // < 0: housing off", 1, true) and lens:find("abs(bus_zbc_edge.x)", 1, true),
 		"shader: negative edge radius means no housing, vignette keeps its size")
 	local src = io.open("gamedata/scripts/zbc_bodycam.script", "rb"):read("*a")
 	check(src:find("cfg.rec_timer and cfg.battery_gauge and visible", 1, true) ~= nil, "battery gauge has its own switch")

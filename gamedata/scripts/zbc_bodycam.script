@@ -299,7 +299,7 @@ local LANES = {
 	faces      = "zbc_faces",
 	face_rows  = "zbc_face_rows",
 	glitch     = "zbc_glitch",     -- x interference, y hit burst, z time of death (0 alive)
-	ir         = "zbc_ir",         -- x low-light mix, y auto-exposure gain
+	ir         = "zbc_ir",         -- x low-light mix, y auto-exposure gain, z camera lines, w swing envelope
 	dirt       = "zbc_dirt",       -- hit times of up to 4 blood splatters (0 empty)
 	blood      = "zbc_blood",      -- how far each splatter's drips have run
 	event      = "zbc_event",      -- x EVENT shown after REC
@@ -1918,7 +1918,9 @@ local function fx_update()
 	fx_event_on = fx_event and F.event_on or false
 	fx_comp = F.comp or 0
 	send("glitch", F.glitch, F.burst, F.death_t, death_age())
-	send("ir",     F.ir, F.exposure or 1, 0, 0)
+	-- z: the lines the camera records (grain, sharpening and compression blocks in its own pixels),
+	-- w: the camera swing envelope (the encoder starves moving blocks)
+	send("ir",     F.ir, F.exposure or 1, tonumber(cfg.sensor_lines) or 0, clamp01(fx_comp))
 	-- the camera tier's low-light noise: more grain in the dark on the old cameras, less on Body 5
 	local T = tiers()
 	if cfg.lens_enabled and cfg.dark_grain and cfg.dark_grain ~= 0 and T then

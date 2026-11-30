@@ -106,7 +106,12 @@ check(bc:find("fx_shake") == nil, "the raw swing value no longer drives compress
 local lens = read("gamedata/shaders/r3/zbc_lens.h")
 check(lens:find("frac%(zbc_time%(%) / 1%.6%)") == nil and lens:find("gop") == nil,
 	"the shader no longer resets the shadow blocking every keyframe (the sawtooth snap)")
-check(lens:find("zbc_shadow_blocks%(y_out, uv, dc %* 0%.7%)") ~= nil, "shadow blocking is a steady share of the compression level")
+-- block-local codec (fx quality P3): the detail it drops follows the steady level and the eased swing
+-- envelope; the per-block quantizer changes once a second but crossfades, so nothing snaps
+check(lens:find("float  lose  = saturate%(dc %* 1%.3") ~= nil, "detail loss is a steady share of the compression level")
+check(lens:find("zbc_comp_swing%(%)") ~= nil and lens:find("saturate%(bus_zbc_ir%.w%)") ~= nil, "moving blocks starve with the eased swing envelope")
+check(lens:find("float  gf    = smoothstep%(0%.0, 0%.25, tg %- gi%)") ~= nil, "the block quantizer crossfades into each new GOP")
+check(lens:find("floor%(y0 %* steps") == nil, "no frame-wide posterize (it banded every gradient)")
 
 if failures > 0 then
 	print(failures .. " check(s) failed")

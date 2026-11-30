@@ -291,9 +291,9 @@ do
 	check(lens:find("float2 zbc_ext_uv%(", 1, false) ~= nil, "zbc_lens.h defines zbc_ext_uv()")
 	check(lens:find("float3 zbc_ext_pass%(", 1, false) ~= nil, "zbc_lens.h defines zbc_ext_pass()")
 
-	-- Exact SampleLevel count preserved (9 taps in zbc_lens.h, 0 in postprocess*.ps)
+	-- Exact SampleLevel count preserved (11 taps in zbc_lens.h, 0 in postprocess*.ps)
 	local _, taps = lens:gsub("SampleLevel", "")
-	check(taps == 9, "zbc_lens.h keeps exact 9 SampleLevel taps (" .. taps .. ")")
+	check(taps == 11, "zbc_lens.h keeps exact 11 SampleLevel taps (9 + the 4-tap spectral CA of the fx quality pass) (" .. taps .. ")")
 
 	-- OSD tag rendering in zbc_osd.h (all 5 tags present and gated inside SHADER_BUS >= 7)
 	check(osd:find("zbc_osd_tag_code%(", 1, false) ~= nil, "zbc_osd.h defines zbc_osd_tag_code()")

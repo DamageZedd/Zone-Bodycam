@@ -53,7 +53,7 @@ local CLAMPS = {   -- the MCM ranges of the scaled keys (zbc_bodycam CLAMPS)
 	aberration = { 0, 1 }, rolling_shutter = { 0, 1.5 }, highlight_blowout = { 0, 1 },
 	walk_bob = { 0, 5 }, impacts = { 0, 5 }, fx_glitch_strength = { 0, 1 }, zoom = { 0.25, 1.5 },
 }
-local DERIVED = { allies_decode_mult = true, allies_pip = true, dark_grain = true, zoom_mult = true }
+local DERIVED = { allies_decode_mult = true, allies_pip = true, dark_grain = true, zoom_mult = true, sensor_lines = true }
 local function copy(t) local o = {} for k, v in pairs(t) do o[k] = v end return o end
 
 -- valid_tier
@@ -118,6 +118,11 @@ do
 	for t = 1, 5 do
 		check(math.abs(x(t, "sharpen") - lines[t] / 1440) < 0.01, ("Body %d sharpening follows %dp"):format(t, lines[t]))
 	end
+	-- the shader sizes grain, sharpening halo and compression blocks in the camera's own pixels
+	for t = 1, 5 do
+		check(T.apply(user, t, CLAMPS).sensor_lines == lines[t], ("Body %d records %d lines (sensor_lines)"):format(t, lines[t]))
+	end
+	check(T.apply(user, nil, CLAMPS).sensor_lines == 0, "no tier: sensor_lines 0 (the shader uses Body 4's 1440)")
 	-- field of view: 130 / 143 / 143 / 160 / 160 deg; a narrower lens zooms in
 	local fov = { 130, 143, 143, 160, 160 }
 	for t = 1, 5 do

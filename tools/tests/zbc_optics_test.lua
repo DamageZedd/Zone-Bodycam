@@ -294,7 +294,7 @@ do
 	check(lens:find("zbc_tstep%(24%.0%)") ~= nil, "chroma noise uses wrapped zbc_tstep() clock, not raw timers.x")
 
 	local _, taps = lens:gsub("SampleLevel", "")
-	check(taps == 9, "zbc_lens.h keeps exact 9 SampleLevel taps (" .. taps .. ")")
+	check(taps == 11, "zbc_lens.h keeps exact 11 SampleLevel taps (9 + the 4-tap spectral CA of the fx quality pass) (" .. taps .. ")")
 
 	for _, path in ipairs({ "gamedata/shaders/r3/postprocess.ps", "gamedata/shaders/r3/postprocess_cm.ps" }) do
 		local src = read(path)
