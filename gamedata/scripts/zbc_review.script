@@ -15,21 +15,26 @@
 
 local floor, min, max = math.floor, math.min, math.max
 
-LIST_ROWS = 9
+LIST_ROWS     = 9
+ROW_MAX_CHARS = 95
 KIND_COLORS = {
-	shots          = { 255, 210, 60 },
-	contact        = { 255, 70, 60 },
-	hit            = { 255, 140, 40 },
-	down           = { 255, 140, 40 },
-	kill           = { 235, 235, 235 },
-	ident          = { 80, 255, 90 },
-	storm          = { 190, 110, 255 },
-	signal         = { 90, 210, 255 },
-	signal_trigger = { 90, 210, 255 },
-	mute           = { 165, 175, 190 },
-	audio_mute     = { 165, 175, 190 },
-	found_footage  = { 255, 200, 90 },
-	signal_lost    = { 255, 55, 55 },
+	shots            = { 255, 210, 60 },
+	contact          = { 255, 70, 60 },
+	hit              = { 255, 140, 40 },
+	down             = { 255, 140, 40 },
+	kill             = { 235, 235, 235 },
+	ident            = { 80, 255, 90 },
+	storm            = { 190, 110, 255 },
+	signal           = { 90, 210, 255 },
+	signal_trigger   = { 90, 210, 255 },
+	mute             = { 165, 175, 190 },
+	audio_mute       = { 165, 175, 190 },
+	found_footage    = { 255, 200, 90 },
+	signal_lost      = { 255, 55, 55 },
+	intel            = { 90, 235, 160 },
+	companion_hit    = { 255, 165, 50 },
+	companion_down   = { 255, 65, 65 },
+	high_tier_mutant = { 255, 85, 110 },
 }
 local DEFAULT_COLOR = { 200, 200, 200 }
 
@@ -64,10 +69,39 @@ local function upper(s)
 	return zbc_allies and zbc_allies.upper_cp1251 and zbc_allies.upper_cp1251(s) or string.upper(s)
 end
 
-local function tr(id, def)
+local function tr_raw(id, def)
 	local s = game and game.translate_string and game.translate_string(id)
-	if type(s) ~= "string" or s == "" or s == id then s = def end
-	return upper(s)
+	if type(s) ~= "string" or s == "" or s == id then return def end
+	return s
+end
+
+local function tr(id, def)
+	return upper(tr_raw(id, def))
+end
+
+local function safe_format(fmt, ...)
+	local ok, res = pcall(string.format, fmt, ...)
+	if ok and type(res) == "string" then return res end
+	return tostring(fmt or "")
+end
+
+local function clamp_text(s, max_len)
+	s = tostring(s or "")
+	if not max_len or max_len < 4 or #s <= max_len then return s end
+	return s:sub(1, max_len - 3) .. "..."
+end
+
+local function style_text_ctrl(ctrl, wrap, small_font)
+	if not ctrl or not ctrl.TextControl then return end
+	local tc = ctrl:TextControl()
+	if not tc then return end
+	if wrap and type(tc.SetTextComplexMode) == "function" then
+		pcall(tc.SetTextComplexMode, tc, true)
+	end
+	if small_font and type(tc.SetFont) == "function" and type(GetFontLetterica16Russian) == "function" then
+		local ok, f = pcall(GetFontLetterica16Russian)
+		if ok and f then pcall(tc.SetFont, tc, f) end
+	end
 end
 
 local function current_tier()
@@ -86,7 +120,7 @@ local function found_footage_list()
 end
 
 -- Formats a single timeline row for display (pure logic, unit-testable)
-function format_event_row(e, is_selected)
+function format_event_row(e, is_selected, max_chars)
 	if type(e) ~= "table" then return "" end
 	local mark = is_selected and "> " or "  "
 	local body
@@ -101,7 +135,8 @@ function format_event_row(e, is_selected)
 			body = txt
 		end
 	end
-	return mark .. "REC " .. rec_clock(e.rec or 0) .. "   " .. tostring(e.clock or "00:00") .. "   " .. body
+	local line = mark .. "REC " .. rec_clock(e.rec or 0) .. "   " .. tostring(e.clock or "00:00") .. "   " .. body
+	return clamp_text(line, max_chars or ROW_MAX_CHARS)
 end
 
 local function format_intel_ru(n)
@@ -119,10 +154,10 @@ end
 
 function format_intel_tag(ff_rec)
 	if type(ff_rec) ~= "table" then return nil end
-	if ff_rec.redeemed == true then return "[UPLOADED]" end
+	if ff_rec.redeemed == true then return tr("st_zbc_review_uploaded", "[UPLOADED]") end
 	if zbc_intel and zbc_intel.estimate_payout then
 		local ru = zbc_intel.estimate_payout(ff_rec)
-		return string.format("[INTEL: %s RU]", format_intel_ru(ru))
+		return upper(safe_format(tr_raw("st_zbc_review_intel_tag", "[INTEL: %s RU]"), format_intel_ru(ru)))
 	end
 	return nil
 end
@@ -134,7 +169,7 @@ function found_footage_hint(ff_rec, at_hub, cfg)
 		local ok, en = pcall(ui_mcm.get, "zone_bodycam/intel_sell_enabled")
 		if ok and en == false then return nil end
 	end
-	if ff_rec.redeemed == true then return "[UPLOADED]" end
+	if ff_rec.redeemed == true then return tr("st_zbc_review_uploaded", "[UPLOADED]") end
 	if not (zbc_intel and zbc_intel.estimate_payout) then return nil end
 
 	local ru = zbc_intel.estimate_payout(ff_rec)
@@ -144,26 +179,31 @@ function found_footage_hint(ff_rec, at_hub, cfg)
 		if ok and sa == true then anywhere = true end
 	end
 	if at_hub == nil and zbc_intel.is_at_safe_hub then
-		at_hub = zbc_intel.is_at_safe_hub()
+		at_hub = zbc_intel.is_at_safe_hub(nil, nil, { force = true })
 	end
+	local unredeemed = (zbc_found_footage and zbc_found_footage.get_unredeemed_count)
+		and tonumber(zbc_found_footage.get_unredeemed_count()) or 1
+	local all_suffix = (unredeemed and unredeemed > 1)
+		and ("  " .. tr_raw("st_zbc_review_upload_all", "[X] Upload all"))
+		or ""
 	if at_hub == true or anywhere then
-		return string.format("[S] Upload intel (+%s RU)", format_intel_ru(ru))
+		return safe_format(tr_raw("st_zbc_review_upload_hub", "[U/Enter] Upload (+%s RU)"), format_intel_ru(ru)) .. all_suffix
 	end
-	return "[S] Upload intel at safe hub"
+	return tr_raw("st_zbc_review_upload_field", "[U/Enter] Upload at hub") .. all_suffix
 end
 
 -- Computes the Body 5 Incident Summary / Found Footage header text for the active view (pure logic)
 function active_header_text(mode, hist, tier, ff_rec, ff_idx, ff_count)
 	if mode == "found_footage" and type(ff_rec) == "table" then
-		local base = string.format("FOUND FOOTAGE [%d/%d]   %s (%s)   %s   LOC: %s   TIME: %s",
+		local base = string.format("%s [%d/%d] %s (%s) | %s | %s",
+			tr("st_zbc_review_ff_title", "FOUND FOOTAGE"),
 			ff_idx or 1, ff_count or 1,
 			upper(ff_rec.stalker_name or "UNKNOWN"),
 			upper(ff_rec.faction_label or ff_rec.faction or "STALKER"),
 			upper(ff_rec.camera_model or "AXON BODY"),
-			upper(ff_rec.level_name or ff_rec.level or "ZONE"),
-			tostring(ff_rec.timestamp or ""))
+			upper(ff_rec.level_name or ff_rec.level or "ZONE"))
 		local tag = format_intel_tag(ff_rec)
-		if tag then base = base .. "   " .. tag end
+		if tag then base = base .. " | " .. tag end
 		return base
 	end
 	if tier and tier >= 5 and zbc_eventlog and zbc_eventlog.build_incident_summary then
@@ -184,18 +224,25 @@ function ZbcReview:__init() super()
 	place(self.bg, 0, 0, 1024, 768)
 	self.bg:SetTextureColor(GetARGB(225, 4, 6, 5))
 	self.title = xml:InitStatic("zbc_text", self)
-	place(self.title, 64, 40, 900, 24)
+	place(self.title, 64, 36, 900, 24)
 	self.mode_bar = xml:InitStatic("zbc_text", self)
-	place(self.mode_bar, 64, 68, 900, 20)
+	place(self.mode_bar, 64, 64, 900, 22)
+	style_text_ctrl(self.mode_bar, false, true)
 	self.summary_bg = xml:InitStatic("zbc_fill", self)
-	place(self.summary_bg, 64, 94, 896, 36)
+	place(self.summary_bg, 64, 90, 896, 48)
 	self.summary_bg:SetTextureColor(GetARGB(180, 14, 28, 34))
 	self.summary_bg:Show(false)
 	self.summary = xml:InitStatic("zbc_text", self)
-	place(self.summary, 76, 102, 872, 22)
+	place(self.summary, 76, 96, 872, 38)
+	style_text_ctrl(self.summary, true, true)
 	self.summary:Show(false)
+	self.intel_status = xml:InitStatic("zbc_text", self)
+	place(self.intel_status, 64, 672, 900, 22)
+	style_text_ctrl(self.intel_status, false, true)
+	self.intel_status:Show(false)
 	self.hint = xml:InitStatic("zbc_text", self)
-	place(self.hint, 64, 712, 900, 20)
+	place(self.hint, 64, 702, 900, 38)
+	style_text_ctrl(self.hint, true, true)
 	self.bar = xml:InitStatic("zbc_fill", self)
 	self.ticks, self.rows = {}, {}
 	for i = 1, (zbc_eventlog and zbc_eventlog.HISTORY_MAX or 300) do
@@ -206,7 +253,8 @@ function ZbcReview:__init() super()
 	self.cursor = xml:InitStatic("zbc_fill", self)
 	for i = 1, LIST_ROWS do
 		local r = xml:InitStatic("zbc_text", self)
-		place(r, 96, 150 + (i - 1) * 34, 860, 24)
+		place(r, 96, 156 + (i - 1) * 32, 860, 24)
+		style_text_ctrl(r, false, true)
 		self.rows[i] = r
 	end
 	self.mode = "live"
@@ -254,21 +302,33 @@ function ZbcReview:Refresh()
 
 	if #ff_list > 0 then
 		if self.mode == "found_footage" then
-			local bar_text = string.format("[MODE: FOUND FOOTAGE %d/%d]   TAB: LIVE FEED   [/]: PREV/NEXT TAPE",
-				self.ff_idx, #ff_list)
-			if self.intel_status_msg and self.intel_status_msg ~= "" then
-				bar_text = bar_text .. "   |   " .. upper(self.intel_status_msg)
-			end
+			local bar_text = upper(safe_format(
+				tr_raw("st_zbc_review_mode_ff", "[MODE: FOUND FOOTAGE %d/%d]  TAB: LIVE  [/]: TAPES"),
+				self.ff_idx, #ff_list))
 			self.mode_bar:TextControl():SetText(bar_text)
 			self.mode_bar:TextControl():SetTextColor(GetARGB(255, 255, 200, 90))
 		else
-			self.mode_bar:TextControl():SetText(string.format("[MODE: LIVE FEED]   TAB: FOUND FOOTAGE (%d RECOVERED)", #ff_list))
+			local bar_text = upper(safe_format(
+				tr_raw("st_zbc_review_mode_live", "[MODE: LIVE FEED]  TAB: FOUND FOOTAGE (%d)"),
+				#ff_list))
+			self.mode_bar:TextControl():SetText(bar_text)
 			self.mode_bar:TextControl():SetTextColor(GetARGB(255, 130, 210, 235))
 		end
 		self.mode_bar:Show(true)
 	else
 		self.mode_bar:TextControl():SetText("")
 		self.mode_bar:Show(false)
+	end
+
+	if self.intel_status then
+		if self.mode == "found_footage" and self.intel_status_msg and self.intel_status_msg ~= "" then
+			self.intel_status:TextControl():SetText(clamp_text(upper(self.intel_status_msg), ROW_MAX_CHARS))
+			self.intel_status:TextControl():SetTextColor(GetARGB(255, 120, 240, 170))
+			self.intel_status:Show(true)
+		else
+			self.intel_status:TextControl():SetText("")
+			self.intel_status:Show(false)
+		end
 	end
 
 	local header = active_header_text(self.mode, hist, tier, ff_rec, self.ff_idx, #ff_list)
@@ -288,14 +348,14 @@ function ZbcReview:Refresh()
 		self.summary:Show(false)
 	end
 
-	local hint_text = tr("st_zbc_review_hint", "Left / right: scrub   Home / End: first / last   Esc: close")
+	local hint_text = tr_raw("st_zbc_review_hint", "Left / right: scrub  Home / End: first / last  Esc: close")
 	if #ff_list > 0 then
-		hint_text = hint_text .. "   Tab: switch feed   [ / ]: cycle tapes"
+		hint_text = hint_text .. "  |  " .. tr_raw("st_zbc_review_hint_ff", "Tab: feed  [/]: tapes")
 	end
 	if self.mode == "found_footage" and ff_rec then
 		local intel_hint = found_footage_hint(ff_rec)
 		if intel_hint and intel_hint ~= "" then
-			hint_text = hint_text .. "   " .. intel_hint
+			hint_text = hint_text .. "  |  " .. intel_hint
 		end
 	end
 	self.hint:TextControl():SetText(hint_text)
@@ -377,10 +437,16 @@ function ZbcReview:OnKeyboard(dik, action)
 		self.sel = nil
 		self.intel_status_msg = nil
 	elseif self.mode == "found_footage" and
-		((K.DIK_S and dik == K.DIK_S) or (K.DIK_RETURN and dik == K.DIK_RETURN) or (K.DIK_NUMPADENTER and dik == K.DIK_NUMPADENTER)) then
+		((K.DIK_U and dik == K.DIK_U) or (K.DIK_RETURN and dik == K.DIK_RETURN) or (K.DIK_NUMPADENTER and dik == K.DIK_NUMPADENTER)) then
 		if zbc_intel and zbc_intel.sell_record then
-			local at_hub = zbc_intel.is_at_safe_hub and zbc_intel.is_at_safe_hub() or false
+			local at_hub = zbc_intel.is_at_safe_hub and zbc_intel.is_at_safe_hub(nil, nil, { force = true }) or false
 			local _, _, _, msg = zbc_intel.sell_record(self.ff_idx, at_hub)
+			self.intel_status_msg = msg
+		end
+	elseif self.mode == "found_footage" and (K.DIK_X and dik == K.DIK_X) then
+		if zbc_intel and zbc_intel.sell_all_records then
+			local at_hub = zbc_intel.is_at_safe_hub and zbc_intel.is_at_safe_hub(nil, nil, { force = true }) or false
+			local _, _, _, msg = zbc_intel.sell_all_records(at_hub)
 			self.intel_status_msg = msg
 		end
 	elseif (K.DIK_LEFT and dik == K.DIK_LEFT) or (K.DIK_A and dik == K.DIK_A)
@@ -401,6 +467,7 @@ function ZbcReview:OnKeyboard(dik, action)
 end
 
 local WND = nil
+local last_closed_at = -1000
 
 function is_open()
 	return WND ~= nil and WND:IsShown()
@@ -414,13 +481,17 @@ function close()
 		end
 		WND = nil
 	end
+	last_closed_at = time_global and time_global() or 0
 	if Unregister_UI then Unregister_UI("ZbcReview") end
 end
 
 function toggle()
+	local now = time_global and time_global() or 0
 	if WND and WND:IsShown() then
-		local now = time_global and time_global() or 0
 		if now - (WND.opened_at or 0) >= CLOSE_DEBOUNCE_MS then close() end
+		return
+	end
+	if now >= last_closed_at and (now - last_closed_at) < CLOSE_DEBOUNCE_MS then
 		return
 	end
 	WND = ZbcReview()
@@ -428,6 +499,11 @@ function toggle()
 	if Register_UI then Register_UI("ZbcReview", "zbc_review") end
 end
 
+local function on_net_destroy()
+	close()
+	last_closed_at = -1000
+end
+
 function on_game_start()
-	RegisterScriptCallback("actor_on_net_destroy", close)
+	RegisterScriptCallback("actor_on_net_destroy", on_net_destroy)
 end

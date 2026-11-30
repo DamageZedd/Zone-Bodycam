@@ -726,16 +726,17 @@ static float4 zbc_crack_px = float4(0.0, 0.0, 0.0, 0.0);
 float2 zbc_crack_offset(float2 uv, float crack)
 {
 	zbc_crack_px = float4(0.0, 0.0, 0.0, 0.0);
-	float2 asp = zbc_aspect();
-	float2 p   = (uv - 0.5) * asp;
-	float  ax  = min(asp.x, 16.0 / 9.0);
-	// Early out across ~85% of the screen outside the lower-left outer corner
-	if (p.x > -0.14 * ax || p.y < 0.06)
+	float2 asp    = zbc_aspect();
+	float2 p      = (uv - 0.5) * asp;
+	float  ax     = min(asp.x, 16.0 / 9.0);
+	float  left_x = -0.50 * asp.x;
+	// Early out across ~85%+ of the screen outside the lower-left outer corner (anchored to full ultrawide left edge)
+	if (p.x > left_x + 0.36 * ax || p.y < 0.06)
 		return float2(0.0, 0.0);
 
-	float2 a0 = float2(-0.50 * ax, 0.46);
-	float2 b0 = float2(-0.36 * ax, 0.35);
-	float2 b1 = lerp(b0, float2(-0.24 * ax, 0.30), saturate(crack * 1.15));
+	float2 a0 = float2(left_x, 0.46);
+	float2 b0 = float2(left_x + 0.14 * ax, 0.35);
+	float2 b1 = lerp(b0, float2(left_x + 0.26 * ax, 0.30), saturate(crack * 1.15));
 
 	float3 best = zbc_crack_seg(p, a0, b0, 1.7);
 	float3 s1   = zbc_crack_seg(p, b0, b1, 4.3);
@@ -744,14 +745,14 @@ float2 zbc_crack_offset(float2 uv, float crack)
 
 	if (crack > 0.30)
 	{
-		float2 c1 = lerp(b0, float2(-0.41 * ax, 0.20), saturate((crack - 0.30) / 0.70));
+		float2 c1 = lerp(b0, float2(left_x + 0.09 * ax, 0.20), saturate((crack - 0.30) / 0.70));
 		float3 s2 = zbc_crack_seg(p, b0, c1, 8.9);
 		if (s2.x < best.x)
 			best = s2;
 	}
 	if (crack > 0.55)
 	{
-		float2 d1 = lerp(b0, float2(-0.27 * ax, 0.43), saturate((crack - 0.55) / 0.45));
+		float2 d1 = lerp(b0, float2(left_x + 0.23 * ax, 0.43), saturate((crack - 0.55) / 0.45));
 		float3 s3 = zbc_crack_seg(p, b0, d1, 13.1);
 		if (s3.x < best.x)
 			best = s3;
@@ -1051,14 +1052,14 @@ float3 zbc_lens_sample(Texture2D tex, float2 uv, out float2 out_src)
 		float2 t   = float2(-n.y, n.x);                                  // tangential
 		float  rn  = saturate(r / (0.5 * length(float2(asp.x, 1.0))));   // 0 centre .. 1 corner
 		float  es  = saturate(bus_zbc_lens.w) * k * smoothstep(0.3, 1.0, rn);
-		float  shp = max(zbc_tier_px(), 0.75) * res;                     // sharpening radius, px
+		float  shp = max(zbc_tier_px(), 0.75 * res);                     // sharpening radius, px
 		float2 l_t = t * ((shp + es * 9.0 * res) * screen_res.zw);
 		float2 l_r = n * ((shp + es * 2.5 * res) * screen_res.zw);
 
 		float3 c_g   = tex.SampleLevel(smp_rtlinear, src, 0).rgb;
 		float3 avg   = c_g;
 		float3 smear = c_g;
-		[branch] if (sh > 0.0001 || es > 0.0001)
+		[branch] if (sh > 0.0001 || es > 0.0001 || bus_zbc_sensor.y > 0.001)
 		{
 			float3 a = tex.SampleLevel(smp_rtlinear, src + l_t, 0).rgb + tex.SampleLevel(smp_rtlinear, src - l_t, 0).rgb;
 			float3 b = tex.SampleLevel(smp_rtlinear, src + l_r, 0).rgb + tex.SampleLevel(smp_rtlinear, src - l_r, 0).rgb;
@@ -1101,8 +1102,9 @@ float3 zbc_lens_sample(Texture2D tex, float2 uv)
 // Modern-gritty Axon CMOS sensor pass (before engine colormap/gamma):
 // block-local H.264 compression, highlight blowout/auto-exposure punch, and CMOS color grade.
 // Screen derivatives ddx_c / ddy_c are passed in from unconditional flow control for quad safety.
-// scene_k: how much of the scene shows here (vignette x auto-exposure gain), to scale zbc_lens_detail.
-float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c, float scene_k)
+// scene_k: how much of the scene shows here (vignette x (1 - osd_mask) x auto-exposure gain), to scale zbc_lens_detail.
+// osd_mask: 0..1 OSD glyph coverage (gates mosquito ringing so OSD edges stay crisp).
+float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c, float scene_k, float osd_mask)
 {
 	float k  = ZBC_INTENSITY;
 	float hb = saturate(bus_zbc_sensor.x) * k;
@@ -1149,7 +1151,7 @@ float3 zbc_sensor_pass(float3 c, float2 uv, float3 ddx_c, float3 ddy_c, float sc
 
 		float2 x8    = floor(frac(px / max(mb * 0.5, 4.0)) * 8.0);
 		float  ring  = cos(3.14159 * (2.0 * x8.x + 1.0) * (5.0 / 16.0)) * cos(3.14159 * (2.0 * x8.y + 1.0) * (3.0 / 16.0));
-		y_out       += ring * 0.018 * dc * smoothstep(0.08, 0.3, grad) * (0.5 + q);
+		y_out       += ring * 0.018 * dc * smoothstep(0.08, 0.3, grad) * (0.5 + q) * (1.0 - osd_mask);
 		c = max(y_out.xxx + ch, 0.0);
 	}
 

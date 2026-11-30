@@ -195,6 +195,145 @@ def write_wav(path, samples):
         wf.writeframes(bytes(frames))
 
 
+def _make_ogg_crc_table():
+    table = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            if r & 0x80000000:
+                r = ((r << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                r = (r << 1) & 0xFFFFFFFF
+        table.append(r)
+    return table
+
+
+_OGG_CRC_TABLE = _make_ogg_crc_table()
+
+
+def ogg_crc(data):
+    """Standard Ogg CRC-32 (polynomial 0x04C11DB7, MSB-first, init 0, no final XOR)."""
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) ^ _OGG_CRC_TABLE[((crc >> 24) ^ b) & 0xFF]) & 0xFFFFFFFF
+    return crc
+
+
+def build_xray_ogg_comment(min_dist=1.0, max_dist=10.0, base_vol=1.0, game_type=0, max_ai_dist=10.0):
+    """Build X-Ray Engine CSoundRender_Source v3 binary OGG comment chunk (24 bytes)."""
+    return struct.pack("<IfffIf", 3, float(min_dist), float(max_dist), float(base_vol), int(game_type), float(max_ai_dist))
+
+
+def _encode_lacing(pkt_len):
+    segs = []
+    rem = pkt_len
+    while rem >= 255:
+        segs.append(255)
+        rem -= 255
+    segs.append(rem)
+    return segs
+
+
+def inject_xray_ogg_comment(ogg_path, comment_bytes=None):
+    """Inject a 24-byte X-Ray v3 comment chunk as user_comments[0] in the Vorbis comment header."""
+    if comment_bytes is None:
+        comment_bytes = build_xray_ogg_comment()
+    if len(comment_bytes) != 24:
+        raise ValueError(f"Expected 24-byte X-Ray v3 comment chunk, got {len(comment_bytes)}")
+
+    with open(ogg_path, "rb") as f:
+        data = f.read()
+
+    out = bytearray()
+    pos = 0
+    injected = False
+    while pos < len(data):
+        if data[pos:pos + 4] != b"OggS":
+            raise ValueError(f"Invalid OggS page magic at offset {pos} in {ogg_path}")
+        nseg = data[pos + 26]
+        segs = list(data[pos + 27:pos + 27 + nseg])
+        body_start = pos + 27 + nseg
+        body_len = sum(segs)
+        page_end = body_start + body_len
+        body = data[body_start:page_end]
+
+        if not injected and body.startswith(b"\x03vorbis"):
+            # Split page segments into individual packets
+            pkt0_seg_count = 0
+            pkt0_len = 0
+            for s in segs:
+                pkt0_seg_count += 1
+                pkt0_len += s
+                if s < 255:
+                    break
+            if pkt0_seg_count == len(segs) and segs[-1] == 255:
+                raise ValueError(f"Vorbis comment packet spans multiple Ogg pages in {ogg_path}")
+
+            pkt0 = body[:pkt0_len]
+            rest_body = body[pkt0_len:]
+            rest_segs = segs[pkt0_seg_count:]
+
+            # Parse Vorbis comment header: "\x03vorbis" + vendor + user_comment_list + framing bit
+            vlen = struct.unpack_from("<I", pkt0, 7)[0]
+            vendor = pkt0[11:11 + vlen]
+            ncom = struct.unpack_from("<I", pkt0, 11 + vlen)[0]
+            off = 15 + vlen
+            comments = []
+            for _ in range(ncom):
+                clen = struct.unpack_from("<I", pkt0, off)[0]
+                comments.append(pkt0[off + 4:off + 4 + clen])
+                off += 4 + clen
+            trailing = pkt0[off:]  # framing byte (0x01) + any padding
+            if not trailing or (trailing[0] & 1) == 0:
+                trailing = b"\x01"
+
+            # Replace existing X-Ray v1/v2/v3 binary comment if present, else prepend
+            if comments and len(comments[0]) in (20, 24):
+                ver = struct.unpack_from("<I", comments[0], 0)[0]
+                if ver in (1, 2, 3):
+                    comments[0] = comment_bytes
+                else:
+                    comments.insert(0, comment_bytes)
+            else:
+                comments.insert(0, comment_bytes)
+
+            new_pkt0 = bytearray(b"\x03vorbis")
+            new_pkt0.extend(struct.pack("<I", len(vendor)))
+            new_pkt0.extend(vendor)
+            new_pkt0.extend(struct.pack("<I", len(comments)))
+            for c in comments:
+                new_pkt0.extend(struct.pack("<I", len(c)))
+                new_pkt0.extend(c)
+            new_pkt0.extend(trailing)
+
+            new_segs = _encode_lacing(len(new_pkt0)) + rest_segs
+            if len(new_segs) > 255:
+                raise ValueError(f"Rebuilt Ogg comment page exceeds 255 segments in {ogg_path}")
+
+            header = bytearray(data[pos:pos + 26])
+            header[22:26] = b"\x00\x00\x00\x00"  # zero CRC before computing
+            new_page = bytearray(header)
+            new_page.append(len(new_segs))
+            new_page.extend(bytes(new_segs))
+            new_page.extend(new_pkt0)
+            new_page.extend(rest_body)
+
+            crc = ogg_crc(new_page)
+            struct.pack_into("<I", new_page, 22, crc)
+            out.extend(new_page)
+            injected = True
+        else:
+            out.extend(data[pos:page_end])
+
+        pos = page_end
+
+    if not injected:
+        raise ValueError(f"Vorbis comment header not found in {ogg_path}")
+
+    with open(ogg_path, "wb") as f:
+        f.write(out)
+
+
 def main():
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -203,6 +342,7 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dir = os.path.join(repo_root, "gamedata", "sounds", "zbc")
     os.makedirs(out_dir, exist_ok=True)
+    xray_comment = build_xray_ogg_comment()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for name, builder in SOUNDS.items():
@@ -228,8 +368,9 @@ def main():
                 ogg_path,
             ]
             subprocess.run(cmd, check=True)
+            inject_xray_ogg_comment(ogg_path, xray_comment)
             size = os.path.getsize(ogg_path)
-            print(f"Generated {ogg_path} ({size} bytes, {len(samples)/SAMPLE_RATE:.3f}s)")
+            print(f"Generated {ogg_path} ({size} bytes, {len(samples)/SAMPLE_RATE:.3f}s, X-Ray v3 ogg-comment)")
 
 
 if __name__ == "__main__":

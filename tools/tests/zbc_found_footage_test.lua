@@ -67,8 +67,23 @@ do
 	check(summary:find("SHOTS: 1", 1, true) ~= nil, "Body 5 summary includes shots fired")
 	check(summary:find("HITS: 1", 1, true) ~= nil, "Body 5 summary includes hits taken")
 	check(summary:find("KILLS: 2 (1 MUTANT)", 1, true) ~= nil, "Body 5 summary includes kills and mutant breakdown")
-	check(summary:find("SIGNAL TRIGGERS: 1", 1, true) ~= nil, "Body 5 summary includes signal triggers")
+	check(summary:find("SIG: 1", 1, true) ~= nil, "Body 5 summary includes compact SIG count")
 	check(stats and stats.duration_s == 45, "Body 5 summary computes engagement duration (55 - 10 = 45s)")
+
+	-- Regression (#265 #15 & #16): intel kind excluded from signal_triggers, new tags present, OFFICER DOWN deduped
+	local intel_ev = ev2.intel_upload("INTEL UPLOADED: SIDOR (+4,800 RU)", "Sidor", "Radar")
+	check(intel_ev and intel_ev.kind == "intel" and intel_ev.tag == "INTEL UPLOAD", "intel_upload uses dedicated intel kind")
+	local _, stats_after_intel = ev2.build_incident_summary(ev2.history, 5)
+	check(stats_after_intel.signal_triggers == 1, "intel upload is NOT counted under signal_triggers")
+
+	check(ev2.TAG_BY_KIND.companion_hit == "SQUAD ALERT", "TAG_BY_KIND has companion_hit")
+	check(ev2.TAG_BY_KIND.companion_down == "OFFICER DOWN", "TAG_BY_KIND has companion_down")
+	check(ev2.TAG_BY_KIND.high_tier_mutant == "HIGH-TIER CONTACT", "TAG_BY_KIND has high_tier_mutant")
+
+	local n_before = #ev2.history
+	ev2.add("down", "OFFICER DOWN", true, 500, "14:10", 100)
+	ev2.add("companion_down", "ALERT: SQUAD DOWN", true, 500.2, "14:10", 100)
+	check(#ev2.history == n_before + 1, "companion_down within 2s of down does not duplicate OFFICER DOWN")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -167,6 +182,46 @@ do
 	check(ff_reloaded.get_record(1).stalker_name == "Stalker_15", "load_state preserves record order")
 	local last_evs = ff_reloaded.get_record(1).events
 	check(#last_evs >= 4 and last_evs[#last_evs].tag == "SIGNAL LOST", "load_state preserves reconstructed events")
+
+	-- Regression (#265 #13): -68s offset formats as [-01:08], NOT [-00:68]
+	local rec_68 = {
+		stalker_name = "Ghost", faction_label = "LONER", camera_model = "AXON BODY 4",
+		tier = 4, level_name = "Radar", timestamp = "2012-06-14 21:00",
+		events = {
+			{ offset_s = -68, clock = "20:58", tag = "SIGNAL TRIGGER", text = "PATROL" },
+			{ offset_s = 0,   clock = "21:00", tag = "SIGNAL LOST",    text = "SIGNAL LOST" },
+		},
+	}
+	local flines = ff.format_record_lines(rec_68)
+	check(flines[3]:find("[-01:08]", 1, true) ~= nil and flines[3]:find("[-00:68]", 1, true) == nil,
+		"format_record_lines formats -68s as [-01:08]")
+
+	-- Regression (#265 #14): anomaly killer detection + clean faction/mutant names
+	local anom_rec = ff.on_npc_death(merc, { section = function() return "zone_mine_electric_strong" end }, { roll = 0.01 })
+	check(anom_rec and anom_rec.cause_kind == "anomaly" and anom_rec.cause == "ELECTRO ANOMALY",
+		"zone_* anomaly killer sets cause_kind='anomaly' and clean ELECTRO ANOMALY name")
+	local stk_rec = ff.on_npc_death(merc, { is_stalker = true, character_community = function() return "actor_dolg" end }, { roll = 0.01 })
+	check(stk_rec and stk_rec.cause_kind == "combat" and stk_rec.cause == "DUTY",
+		"stalker killer community cleaned via faction_display_name (actor_dolg -> DUTY)")
+	local mut_rec = ff.on_npc_death(merc, { is_mutant = true, section = function() return "bloodsucker_red_strong" end }, { roll = 0.01 })
+	check(mut_rec and mut_rec.cause_kind == "mutant" and string.upper(mut_rec.cause) == "BLOODSUCKER",
+		"mutant killer section cleaned (bloodsucker_red_strong -> BLOODSUCKER)")
+
+	-- Regression (#265 #6): remote A-Life death (> 25m, non-actor killer) rejected; close witness & actor kill allowed
+	local ff_prox = load_mod("gamedata/scripts/zbc_found_footage.script", {
+		IsStalker = function(o) return o and o.is_stalker ~= false end,
+		db = { actor = { id = function() return 0 end, position = function() return { x = 0, y = 0, z = 0 } end } },
+	})
+	local far_npc = { id = function() return 301 end, character_name = function() return "Far" end, character_community = function() return "killer" end, position = function() return { x = 150, y = 0, z = 0 } end }
+	local near_npc = { id = function() return 302 end, character_name = function() return "Near" end, character_community = function() return "killer" end, position = function() return { x = 15, y = 0, z = 0 } end }
+	local other_killer = { id = function() return 400 end, is_stalker = true, character_community = function() return "bandit" end }
+	local actor_killer = { id = function() return 0 end, is_stalker = true, character_community = function() return "actor_stalker" end }
+	check(ff_prox.on_npc_death(far_npc, other_killer, { roll = 0.01 }) == nil,
+		"remote A-Life death (>25m, non-actor killer) does not grant telepathic found footage")
+	check(ff_prox.on_npc_death(near_npc, other_killer, { roll = 0.01 }) ~= nil,
+		"close-range witnessed death (<=25m) grants found footage")
+	check(ff_prox.on_npc_death(far_npc, actor_killer, { roll = 0.01 }) ~= nil,
+		"actor kill at long range grants found footage")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -288,6 +343,18 @@ do
 		"']' cycles to second recovered tape (Borya)")
 	inst:OnKeyboard(15, 1) -- Tab -> back to live
 	check(inst.mode == "live", "Tab toggles back to live feed")
+
+	-- Regression (#265 #8 & #16): KIND_COLORS covers new kinds & format_event_row clamps long lines
+	check(env.KIND_COLORS.intel ~= nil and env.KIND_COLORS.companion_hit ~= nil
+		and env.KIND_COLORS.companion_down ~= nil and env.KIND_COLORS.high_tier_mutant ~= nil,
+		"KIND_COLORS includes intel, companion_hit, companion_down, and high_tier_mutant")
+	local long_row = env.format_event_row({
+		rec = 123, clock = "14:22", kind = "kill", tag = "KILL",
+		text = "SUBJECT DOWN WITH EXTREMELY LONG METADATA STRING TO TEST HORIZONTAL OVERFLOW CLAMPING",
+		weapon = "AK-74M TACTICAL CUSTOM", target = "MONOLITH EXOSKELETON LEADER", location = "AGROPROM UNDERGROUND",
+	}, true)
+	check(#long_row <= env.ROW_MAX_CHARS and long_row:sub(-3) == "...",
+		"format_event_row clamps/ellipsizes long rows to ROW_MAX_CHARS")
 end
 
 if failures > 0 then

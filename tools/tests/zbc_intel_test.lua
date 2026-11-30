@@ -71,6 +71,104 @@ do
 		"distant trader does not trigger safe hub")
 	check(intel.is_at_safe_hub(actor, "l01_escape", { traders = { hostile_trader } }) == false,
 		"hostile trader does not trigger safe hub")
+
+	-- Regression (#265 #4): db.storage scan catches CAI_Trader (Sidorovich/Forester), trader_autoinject >= 1,
+	-- actor:is_talking() with friendly trader, xr_zones.is_in_safe_zone, l05_bar hostility guard, & 0.75s throttle
+	local now_ms = 1000
+	local storage_scans = 0
+	local talking_now = false
+	local talking_npc = nil
+	local in_xr_zone = false
+	local bar_hostile = false
+	local sidor = {
+		pos = { x = 105, y = 0, z = 100 },
+		alive = function() return true end,
+		clsid = function() return 999 end,
+		section = function() return "esc_m_trader" end,
+	}
+	local tech = {
+		pos = { x = 108, y = 0, z = 100 },
+		alive = function() return true end,
+		section = function() return "mar_base_stalker_tech" end,
+		_trader_type = 1, -- MECHANIC
+	}
+	local comp_npc = {
+		pos = { x = 102, y = 0, z = 100 },
+		alive = function() return true end,
+		section = function() return "sim_default_stalker_1" end,
+		_trader_type = 0, -- COMPANION (must NOT count as hub!)
+	}
+	local live_storage = {}
+	local intel_live = load_mod("gamedata/scripts/zbc_intel.script", {
+		time_global = function() return now_ms end,
+		clsid = { script_trader = 999, trader = 998 },
+		game_object = { enemy = 2 },
+		trader_autoinject = {
+			get_trader_type = function(npc)
+				storage_scans = storage_scans + 1
+				return npc._trader_type or -1
+			end,
+		},
+		mob_trade = { GetTalkingNpc = function() return talking_npc end },
+		xr_zones = { is_in_safe_zone = function() return in_xr_zone end },
+		game_relations = {
+			is_factions_enemies = function(a, b) return bar_hostile and b == "dolg" end,
+		},
+		db = {
+			actor = {
+				pos = { x = 100, y = 0, z = 100 },
+				is_talking = function() return talking_now end,
+				character_community = function() return "actor_freedom" end,
+			},
+			storage = live_storage,
+		},
+		level = { name = function() return "l01_escape" end },
+	})
+
+	live_storage[10] = { object = comp_npc }
+	check(intel_live.is_at_safe_hub(nil, "l01_escape") == false, "companion (trader_type=0) does not trigger safe hub")
+
+	live_storage[11] = { object = sidor }
+	check(intel_live.is_at_safe_hub(nil, "l01_escape") == true, "CAI_Trader Sidorovich in db.storage triggers safe hub")
+	live_storage[11] = nil
+
+	live_storage[12] = { object = tech }
+	check(intel_live.is_at_safe_hub(nil, "l01_escape") == true, "mechanic (trader_autoinject >= 1) triggers safe hub")
+	live_storage[12] = nil
+
+	talking_now = true
+	talking_npc = sidor
+	check(intel_live.is_at_safe_hub(nil, "l01_escape") == true, "actor:is_talking() with friendly trader triggers safe hub")
+	talking_now = false
+	talking_npc = nil
+
+	in_xr_zone = true
+	check(intel_live.is_at_safe_hub(nil, "l01_escape") == true, "xr_zones.is_in_safe_zone triggers safe hub")
+	in_xr_zone = false
+
+	bar_hostile = true
+	check(intel_live.is_at_safe_hub(nil, "l05_bar") == false, "l05_bar returns false when actor faction is hostile to Duty")
+	bar_hostile = false
+	check(intel_live.is_at_safe_hub(nil, "l05_bar") == true, "l05_bar returns true when friendly to Duty and no nearby enemies")
+
+	-- Throttling check: repeated live calls within 0.75s use cache without re-scanning db.storage
+	storage_scans = 0
+	live_storage[12] = { object = tech }
+	intel_live.reset()
+	check(intel_live.is_at_safe_hub() == true, "first live hub check returns true")
+	local scans_after_1 = storage_scans
+	now_ms = 1200 -- +0.2s (< 0.75s)
+	check(intel_live.is_at_safe_hub() == true and storage_scans == scans_after_1, "live hub check throttled within 0.75s")
+	now_ms = 2000 -- +1.0s (>= 0.75s)
+	check(intel_live.is_at_safe_hub() == true and storage_scans > scans_after_1, "live hub check refreshes after 0.75s")
+
+	-- Regression (#266 #12): update_hub_sync and read_cfg skip ui_mcm.get when cfg supplies keys
+	local mcm_calls = 0
+	local intel_mcm = load_mod("gamedata/scripts/zbc_intel.script", {
+		ui_mcm = { get = function() mcm_calls = mcm_calls + 1 return true end },
+	})
+	intel_mcm.update_hub_sync(0.1, false, 4, { hub_sync = true, intel_sell_enabled = true, intel_sell_anywhere = false })
+	check(mcm_calls == 0, "update_hub_sync skips ui_mcm.get when cfg supplies hub_sync")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -214,6 +312,7 @@ do
 	check(money_given == 1200 + 16500, "db.actor:give_money awarded exact total RU")
 	check(goodwill_given == 15 + bgw and bgw > 0, "goodwill awarded safely via relation_registry")
 	check(#logged == 2 and #sell_events == 2, "eventlog and on_sell callback fired on sales")
+	check(logged[1].kind == "intel" and logged[2].kind == "intel", "intel sales log dedicated 'intel' kind, not 'signal'")
 
 	-- Batch sell when nothing left fails gracefully
 	local bok2, bru2, _, _, bcount2 = intel.sell_all_records(true)
@@ -259,6 +358,7 @@ do
 	local at_hub_now = false
 	local ff = load_mod("gamedata/scripts/zbc_found_footage.script")
 	ff.add_record(ff.build_record({ stalker_name = "Sokol", faction = "stalker", tier = 4, level = "zaton", timestamp = "2012-06-14 20:00", npc_id = 77 }))
+	ff.add_record(ff.build_record({ stalker_name = "Makar", faction = "killer", tier = 5, level = "l10_radar", timestamp = "2012-06-14 21:00", npc_id = 78 }))
 
 	local intel = load_mod("gamedata/scripts/zbc_intel.script", {
 		zbc_found_footage = ff,
@@ -284,7 +384,7 @@ do
 		DIK_keys = {
 			DIK_ESCAPE = 1, DIK_TAB = 15, DIK_RETURN = 28, DIK_LBRACKET = 26, DIK_RBRACKET = 27,
 			DIK_LEFT = 203, DIK_RIGHT = 205, DIK_UP = 200, DIK_DOWN = 208,
-			DIK_A = 30, DIK_D = 32, DIK_W = 17, DIK_S = 31, DIK_HOME = 199, DIK_END = 207,
+			DIK_A = 30, DIK_D = 32, DIK_W = 17, DIK_S = 31, DIK_U = 22, DIK_X = 45, DIK_HOME = 199, DIK_END = 207,
 		},
 		ui_events = { WINDOW_KEY_PRESSED = 1 },
 		zbc_bodycam = { review_key_now = function() return 211 end, rec_seconds = function() return 30 end, active_tier = function() return 4 end },
@@ -321,27 +421,42 @@ do
 	rc()
 
 	local inst = env.ZbcReview()
-	inst:OnKeyboard(15, 1) -- Tab -> found_footage
+	inst:OnKeyboard(15, 1) -- Tab -> found_footage (record 1 = Makar, Body 5 Merc = 8,750 RU)
 	check(inst.mode == "found_footage", "review enters found_footage mode")
-	check(texts_by_ctrl[inst.summary]:find("[INTEL: 4,800 RU]", 1, true) ~= nil,
-		"Found Footage summary displays [INTEL: 4,800 RU]")
-	check(texts_by_ctrl[inst.hint]:find("[S] Upload intel at safe hub", 1, true) ~= nil,
-		"Field hint displays '[S] Upload intel at safe hub'")
+	check(texts_by_ctrl[inst.summary]:find("[INTEL: 8,750 RU]", 1, true) ~= nil,
+		"Found Footage summary displays [INTEL: 8,750 RU]")
+	check(texts_by_ctrl[inst.hint]:find("[U/Enter] Upload at hub", 1, true) ~= nil,
+		"Field hint displays '[U/Enter] Upload at hub'")
 
-	-- Attempt sell in field with S (31) -> remains unredeemed
-	inst:OnKeyboard(31, 1)
-	check(ff.get_record(1).redeemed == false, "Pressing S in field does not sell record")
+	-- Attempt upload in field with U (22) -> remains unredeemed
+	inst:OnKeyboard(22, 1)
+	check(ff.get_record(1).redeemed == false, "Pressing U in field does not sell record")
 
-	-- Enter safe hub -> hint updates to +4,800 RU; pressing Enter (28) or S (31) sells it
+	-- Enter safe hub -> hint updates to +8,750 RU + [X] Upload all
 	at_hub_now = true
 	inst:Refresh()
-	check(texts_by_ctrl[inst.hint]:find("[S] Upload intel (+4,800 RU)", 1, true) ~= nil,
-		"Hub hint displays '[S] Upload intel (+4,800 RU)'")
+	check(texts_by_ctrl[inst.hint]:find("[U/Enter] Upload (+8,750 RU)", 1, true) ~= nil,
+		"Hub hint displays '[U/Enter] Upload (+8,750 RU)'")
+	check(texts_by_ctrl[inst.hint]:find("[X] Upload all", 1, true) ~= nil,
+		"Hub hint displays '[X] Upload all' when > 1 unredeemed tape")
 
-	inst:OnKeyboard(28, 1) -- Enter
-	check(ff.get_record(1).redeemed == true, "Pressing Enter at safe hub uploads/sells intel")
+	-- Regression (#265 #5): DIK_S (31) MUST scroll down, NOT sell the tape!
+	inst.sel = 1
+	inst:OnKeyboard(31, 1) -- S
+	check(inst.sel == 2 and ff.get_record(1).redeemed == false,
+		"DIK_S scrolls down in found_footage mode without selling intel")
+
+	-- DIK_U (22) uploads single selected tape
+	inst:OnKeyboard(22, 1) -- U
+	check(ff.get_record(1).redeemed == true and ff.get_record(2).redeemed == false,
+		"DIK_U uploads only the selected tape at safe hub")
 	check(texts_by_ctrl[inst.summary]:find("[UPLOADED]", 1, true) ~= nil,
 		"After upload, Found Footage summary shows [UPLOADED]")
+
+	-- DIK_X (45) uploads remaining unredeemed tape(s) via sell_all_records
+	inst:OnKeyboard(45, 1) -- X
+	check(ff.get_record(2).redeemed == true and ff.get_unredeemed_count() == 0,
+		"DIK_X uploads all remaining unredeemed tapes via sell_all_records")
 end
 
 if failures > 0 then

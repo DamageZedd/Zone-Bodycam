@@ -646,6 +646,19 @@ local function npc_name(obj)
 end
 
 -- a stalker's rank as the game names it ("st_rank_veteran"), as Identification UI shows it; none for mutants
+-- Notify Axon Respond when a high-tier mutant is detected or identified on the bodycam feed.
+function notify_respond_mutant(species, dist, cfg)
+	if type(species) ~= "string" or species == "" then return false end
+	if not (zbc_respond and type(zbc_respond.on_high_tier_mutant) == "function") then return false end
+	local tier = nil
+	if zbc_bodycam and type(zbc_bodycam.active_tier) == "function" then
+		local ok_t, t = pcall(zbc_bodycam.active_tier)
+		if ok_t then tier = t end
+	end
+	local ok, fired = pcall(zbc_respond.on_high_tier_mutant, species, dist, tier, cfg)
+	return ok and fired == true
+end
+
 local function read_rank(obj) return ranks.get_obj_rank_name(obj) end
 local function npc_rank(obj)
 	if not (IsStalker(obj) and ranks and ranks.get_obj_rank_name) then return "" end
@@ -1216,12 +1229,16 @@ local function step_entity(
 			companion = companion,
 			health = companion and tonumber(obj.health) or nil,
 			mutant = is_mon and true or false,
+			mutant_species = is_mon and (kind or (obj.section and obj:section())) or nil,
 			hostile = (is_mon or rel == game_object.enemy) and true or false,
 			base_alpha = alpha_at(dist, outside and base_range or range),
 			bcx = bcx, bcy = bcy, bw = bw, bh = bh,
 			dcx = dcx, dcy = dcy, dw = dot_w, dh = dot_h,
 		}
 		states[id] = ent
+		if is_mon and ent.mutant_species then
+			notify_respond_mutant(ent.mutant_species, dist, cfg)
+		end
 		return ent.vis > 0
 	end
 
@@ -1634,6 +1651,9 @@ local function step_reveal(ent)
 			remember_known(id)
 			id_progress[id] = nil
 			if zbc_eventlog and zbc_eventlog.identified then zbc_eventlog.identified(ent.name) end
+			if ent.mutant and ent.mutant_species then
+				notify_respond_mutant(ent.mutant_species, ent.dist, LG.cfg)
+			end
 		else
 			id_progress[id] = ent.reveal_t / t_full
 		end
@@ -2001,6 +2021,7 @@ function update(pool, cfg, L, visible)
 	LG.now = now
 	LG.dt = dt
 	LG.fov = dev.fov
+	LG.cfg = cfg
 	local dir = dev.cam_dir
 	frame_dir = dir
 	frame_sx, frame_sy, frame_sz = 1, 0, 0

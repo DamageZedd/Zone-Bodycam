@@ -345,6 +345,72 @@ do
 
 	le.droplets_reset = nil
 	check(fx_env.wipe_drops() == false, "no visor drops wipe available: nothing, no error")
+
+	-- Regression (#266 #10): UI guard blocks T in MCM/menus, on_lens_wipe() is deduplicated (called once),
+	-- and active condensation without a mask plays wipe animation even when lens_rain == false
+	do
+		local wipe_calls, clean_calls, drop_resets = 0, 0, 0
+		local cond_now = 0
+		local ui_open = false
+		local menu_mode = 0
+		opts.lens_enabled = true
+		opts.lens_rain = true
+		fx_on = true
+		mask_on = false
+		le.droplets_reset = function() drop_resets = drop_resets + 1 end
+		ae.mc_anm_state = 0
+		ae.Hit_MaskCleaning = function()
+			clean_calls = clean_calls + 1
+			if ae.is_mask_on() then ae.mc_anm_state = 1 end
+		end
+		fx_env.Check_UI = function() return ui_open end
+		fx_env.actor_menu = setmetatable({}, { __index = function(_, k) if k == "last_mode" then return menu_mode end end })
+		fx_env.zbc_optics = {
+			get_state = function() return { condensation = cond_now, thermal_timer = 0 } end,
+			on_lens_wipe = function() wipe_calls = wipe_calls + 1; return cond_now end,
+		}
+
+		-- Blocked while Check_UI() is true (e.g. typing T in MCM device_label / save / stash dialog)
+		ui_open = true
+		cond_now = 0.5
+		cbs.on_key_release(DIK_T)
+		check(wipe_calls == 0 and clean_calls == 0 and drop_resets == 0, "Check_UI() == true blocks T lens wipe")
+
+		-- Blocked while actor_menu.last_mode ~= 0 (inventory / loot / trade open)
+		ui_open = false
+		menu_mode = 4
+		cbs.on_key_release(DIK_T)
+		check(wipe_calls == 0 and clean_calls == 0 and drop_resets == 0, "actor_menu.last_mode ~= 0 blocks T lens wipe")
+
+		-- Normal gameplay with lens_rain == true: on_lens_wipe() called ONCE (deduplicated!) + hand animation plays
+		menu_mode = 0
+		ae.mc_anm_state = 0
+		cbs.on_key_release(DIK_T)
+		check(wipe_calls == 1 and clean_calls == 1 and drop_resets == 0,
+			"T calls zbc_optics.on_lens_wipe() once (no duplicate call) and starts wipe animation")
+
+		-- lens_rain == false WITH active condensation (no mask): plays hand wipe animation without touching droplets_reset
+		opts.lens_rain = false
+		ae.mc_anm_state = 0
+		cond_now = 0.4
+		cbs.on_key_release(DIK_T)
+		check(wipe_calls == 2 and clean_calls == 2 and drop_resets == 0,
+			"active condensation with lens_rain=false still plays hand wipe animation")
+
+		-- lens_rain == false WITHOUT active condensation: does NOT play hand wipe animation or reset droplets
+		ae.mc_anm_state = 0
+		cond_now = 0
+		cbs.on_key_release(DIK_T)
+		check(clean_calls == 2 and drop_resets == 0,
+			"dry lens with lens_rain=false does not play wipe animation")
+
+		fx_env.Check_UI = nil
+		fx_env.actor_menu = nil
+		fx_env.zbc_optics = nil
+		ae.Hit_MaskCleaning, ae.mc_anm_state = nil, nil
+		le.droplets_reset = nil
+	end
+
 	fx_env.key_bindings, fx_env.dik_to_bind = nil, nil
 	cbs.on_key_release(DIK_T)   -- missing engine globals: no error
 	fx_env.level_environment = nil

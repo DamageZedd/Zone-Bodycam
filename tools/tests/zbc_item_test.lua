@@ -960,6 +960,81 @@ do
 	end
 end
 
+-- Regressions (#265 #11, #266 #6a): low_battery_alert defers audible beep to zbc_audio when loaded,
+-- and has_power / active_tier / battery_level / active_device_label lazily scan before actor_on_first_update
+do
+	-- #265 #11: low_battery_alert() skips vanilla RF beep when zbc_audio is present, plays when absent
+	local msgs, snd_plays = 0, 0
+	local G_aud = load_script({
+		db = { actor = {} },
+		actor_menu = { set_msg = function() msgs = msgs + 1 end },
+		game = { translate_string = function(s) return s end },
+		sound_object = setmetatable({ s2d = 1 }, {
+			__call = function() return { play = function() snd_plays = snd_plays + 1 end } end,
+		}),
+		zbc_audio = { update = function() end },
+	})
+	check(G_aud.low_battery_alert() == true and msgs == 1 and snd_plays == 0,
+		"low_battery_alert skips duplicate RF beep when zbc_audio is loaded")
+	G_aud.zbc_audio = nil
+	check(G_aud.low_battery_alert() == true and msgs == 2 and snd_plays == 1,
+		"low_battery_alert plays fallback RF beep when zbc_audio is absent")
+
+	-- #266 #6a: zbc_bodycam.actor_on_first_update running before zbc_item.actor_on_first_update
+	local cbs = {}
+	local now_ms = 500
+	local cam_cond = 0.85
+	local cam_sec = "zbc_bodycam_5"
+	local cam_obj = {
+		id = function() return 701 end,
+		section = function() return cam_sec end,
+		condition = function() return cam_cond end,
+		set_condition = function(_, c) cam_cond = c end,
+		parent = function() return { id = function() return 0 end } end,
+	}
+	local G_race = load_script({
+		AC_ID = 0,
+		db = { actor = { iterate_inventory = function(_, fn, ctx) fn(ctx, cam_obj) end } },
+		time_global = function() return now_ms end,
+		level = { object_by_id = function(id) return id == 701 and cam_obj or nil end },
+		ui_mcm = { get = function(k)
+			if k == "zone_bodycam/enabled" then return true end
+			if k == "zone_bodycam_item/tier_limits" then return true end
+			return nil
+		end },
+		item_device = { get_power_critical = function() return 0.05 end },
+		game_difficulties = { get_eco_factor = function() return 1 end },
+		actor_menu = { set_msg = function() end },
+		game = { translate_string = function(s) return s end },
+		zbc_bodycam = {
+			set_power_gate = function() end,
+			set_battery_source = function() end,
+			set_device_source = function() end,
+			set_tier_source = function() end,
+		},
+		RegisterScriptCallback = function(name, fn) cbs[name] = fn end,
+		printf = function() end,
+	})
+	G_race.on_game_start()
+	-- Query BEFORE cbs.actor_on_first_update() runs!
+	check(G_race.active_tier() == 5, "active_tier() lazily scans before actor_on_first_update")
+	check(G_race.has_power() == true, "has_power() returns true on frame 1 before actor_on_first_update")
+	check(near(G_race.battery_level(), 0.85), "battery_level() works before actor_on_first_update")
+	check(G_race.active_device_label() == "AXON BODY 5", "active_device_label() works before actor_on_first_update")
+	cbs.actor_on_first_update()
+	check(G_race.has_power() == true and G_race.active_tier() == 5, "subsequent actor_on_first_update stays consistent")
+
+	-- Level transition / second save load (now_ms > previous next_scan): net_destroy resets ready so frame 1 re-scans
+	now_ms = 50000
+	cbs.actor_on_update()
+	cbs.actor_on_net_destroy()
+	cam_sec = "zbc_bodycam_2"
+	cam_cond = 0.70
+	now_ms = 100
+	check(G_race.active_tier() == 2 and G_race.has_power() == true,
+		"after actor_on_net_destroy, lazy scan works again before next actor_on_first_update")
+end
+
 if failures > 0 then
 	print(failures .. " check(s) failed")
 	os.exit(1)

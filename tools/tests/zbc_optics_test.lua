@@ -279,6 +279,29 @@ do
 	local x, y, z, w = opt.update(0.05, 1.0, 1.0, false, true, 1, { enabled = false })
 	check(x == 0 and y == 0 and z == 0 and w == 0, "enabled=false outputs (0,0,0,0)")
 	check(#calls == 3 and calls[3].x == 0 and calls[3].y == 0 and calls[3].z == 0 and calls[3].w == 0, "enabled=false zeroes Shader Bus")
+
+	-- Regression #9: on_repair() still pushes w=0 when sent_cache == nil (e.g. MCM reset_lens_crack after main_menu_on_init)
+	opt.reset()
+	opt.on_heavy_hit(1.0, 1, nil, function() return 0.01 end)
+	opt.update(0.05, 0.8, 1.0, false, false, 1, { optics_condensation = true, optics_condensation_strength = 0.5 })
+	local before_calls = #calls
+	local prev_y = calls[before_calls].y
+	check(calls[before_calls].w > 0.3, "crack sent to Shader Bus before opening MCM (" .. calls[before_calls].w .. ")")
+	opt.clear_send_cache()
+	opt.on_repair()
+	check(#calls == before_calls + 1, "on_repair() pushes live update even after clear_send_cache()")
+	check(calls[#calls].w == 0 and math.abs(calls[#calls].y - prev_y) < 1e-6,
+		"on_repair() clears crack w=0 while preserving live blowout/chroma/condensation behind pause menu")
+
+	-- Also works if on_repair() is called before any update() ever ran while Shader Bus is available
+	local fresh_calls = {}
+	local fresh_opt = load_optics({
+		try_register = function(lane) return "tok_" .. lane end,
+		set = function(tok, fx, fy, fz, fw) fresh_calls[#fresh_calls + 1] = { x = fx, y = fy, z = fz, w = fw } end,
+	})
+	fresh_opt.set_crack(0.6)
+	fresh_opt.on_repair()
+	check(#fresh_calls == 1 and fresh_calls[1].w == 0, "on_repair() pushes w=0 even before first update() when bus_ready()")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -292,6 +315,10 @@ do
 	check(lens:find("bus_zbc_optics%.z > 0%.001") ~= nil, "condensation guarded by bus_zbc_optics.z > 0.001")
 	check(lens:find("bus_zbc_optics%.w > 0%.001") ~= nil, "lens crack guarded by bus_zbc_optics.w > 0.001")
 	check(lens:find("zbc_tstep%(24%.0%)") ~= nil, "chroma noise uses wrapped zbc_tstep() clock, not raw timers.x")
+	check(lens:find("float  left_x = %-0%.50 %* asp%.x;", 1, false) ~= nil,
+		"ultrawide lens crack origin anchored to full left edge (-0.50 * asp.x)")
+	check(lens:find("p%.x > left_x %+ 0%.36 %* ax", 1, false) ~= nil,
+		"ultrawide lens crack early-out anchored relative to left_x")
 
 	local _, taps = lens:gsub("SampleLevel", "")
 	check(taps == 11, "zbc_lens.h keeps exact 11 SampleLevel taps (9 + the 4-tap spectral CA of the fx quality pass) (" .. taps .. ")")
@@ -300,6 +327,8 @@ do
 		local src = read(path)
 		check(src:find("zbc_optics_uv", 1, true) ~= nil, path .. " calls zbc_optics_uv")
 		check(src:find("zbc_optics_pass", 1, true) ~= nil, path .. " calls zbc_optics_pass")
+		check(src:find("ZBC_ACTIVE && ZBC_OPTICS_UV", 1, true) ~= nil, path .. " gates zbc_optics_uv on ZBC_ACTIVE")
+		check(src:find("ZBC_ACTIVE && ZBC_OPTICS", 1, true) ~= nil, path .. " gates zbc_optics_pass on ZBC_ACTIVE")
 		check(src:find("zbc_osd_composite") > src:find("zbc_optics_pass"), path .. " draws OSD on top of optical effects")
 		check(not src:find("SampleLevel"), path .. " adds zero SampleLevel taps")
 	end

@@ -259,6 +259,129 @@ do
 	check(M2.repair_lens_with_toolkit() == true, "repair_lens_with_toolkit succeeds with cleaning_kit_u")
 	check(H2.get_repairs() == 3, "cleaning_kit_u triggers zbc_optics.on_repair()")
 	clean._parent = nil
+
+	-- 4c. Regressions (#266 #3, #4, #8): real GAMMA/Anomaly repair kits + status reasons,
+	--     per-camera crack persistence (no drop/sell leak, no multi-camera ping-pong wipe), and tier_limits=false Flex POV
+	do
+		-- Real GAMMA/Anomaly field repair & cleaning kits recognized; non-repair kits rejected
+		local valid_kits = {
+			"itm_basickit", "itm_advancedkit", "itm_expertkit",
+			"itm_gunsmith_toolkit", "itm_outfit_toolkit",
+			"itm_repairkit_tier_1", "itm_repairkit_tier_2", "itm_repairkit_tier_3",
+			"helmet_repair_kit", "light_repair_kit", "medium_repair_kit", "heavy_repair_kit", "exo_repair_kit",
+			"armor_repair_fa", "partskit_tool", "toolkit_p", "toolkit_s", "toolkit_r5", "toolkit_r7",
+			"glue_b", "glue_a", "glue_e", "gun_oil", "gun_oil_ru_d", "solvent", "cleaning_kit_p",
+		}
+		for _, ksec in ipairs(valid_kits) do
+			check(M2.is_repair_kit(ksec) == true, "is_repair_kit accepts " .. ksec)
+		end
+		for _, bad in ipairs({ "medkit", "bandage", "vodka", "itm_drugkit", "itm_ammokit", "" }) do
+			check(M2.is_repair_kit(bad) == false, "is_repair_kit rejects " .. bad)
+		end
+
+		-- ini_sys fallback for custom modded repair items (repair_type or kind == i_repair, still rejecting drugkit/ammokit)
+		M2.ini_sys = {
+			r_string_ex = function(_, sec, key)
+				if sec == "custom_wpn_kit" and key == "repair_type" then return "weapon" end
+				if sec == "custom_visor_polish" and key == "kind" then return "i_repair" end
+				if sec == "itm_drugkit" and key == "kind" then return "i_kit" end
+				return nil
+			end,
+		}
+		check(M2.is_repair_kit("custom_wpn_kit") == true, "is_repair_kit accepts ini_sys repair_type")
+		check(M2.is_repair_kit("custom_visor_polish") == true, "is_repair_kit accepts ini_sys kind == i_repair")
+		check(M2.is_repair_kit("itm_drugkit") == false, "is_repair_kit rejects itm_drugkit even with kind == i_kit")
+		M2.ini_sys = nil
+
+		-- Full crack + toolkit status + drop/sell + multi-camera + tier_limits=false harness
+		local live_crack = 0
+		local tier_limits_mcm = true
+		local M3, H3 = make_env()
+		M3.ui_mcm = {
+			get = function(k)
+				if k == "zone_bodycam/enabled" then return true end
+				if k == "zone_bodycam_item/battery_game_hours" then return 14 end
+				if k == "zone_bodycam_item/tier_limits" then return tier_limits_mcm end
+				return nil
+			end,
+		}
+		M3.zbc_optics = {
+			get_crack = function() return live_crack end,
+			set_crack = function(v) live_crack = v end,
+			on_repair = function() live_crack = 0 end,
+		}
+
+		local c_old = H3.add_item(401, "zbc_bodycam_1", 0.80)
+		local flex3 = H3.add_item(499, "zbc_flex_pov", 1.0)
+		H3.cbs.actor_on_first_update()
+
+		-- #266 #8: tier_limits == true blocks Gen 1 Flex POV; tier_limits == false allows Gen 1..3 Flex POV
+		check(M3.has_flex_pov() == false and M3.active_device_label() == "AXON BODY",
+			"tier_limits=true blocks Flex POV on Gen 1")
+		tier_limits_mcm = false
+		H3.cbs.on_option_change()
+		check(M3.has_flex_pov() == true and M3.active_device_label() == "AXON FLEX POV",
+			"tier_limits=false enables Flex POV and label on Gen 1")
+		tier_limits_mcm = true
+		H3.cbs.on_option_change()
+		check(M3.has_flex_pov() == false, "re-enabling tier_limits re-gates Gen 1 Flex POV")
+		flex3._parent = nil
+
+		-- #266 #3: repair_lens_with_toolkit status reasons
+		local ok_r, reason = M3.repair_lens_with_toolkit()
+		check(ok_r == false and reason == "not_cracked", "un-cracked lens returns (false, 'not_cracked')")
+		live_crack = 0.65
+		ok_r, reason = M3.repair_lens_with_toolkit()
+		check(ok_r == false and reason == "no_kit" and live_crack == 0.65, "cracked lens without kit returns (false, 'no_kit')")
+		local rkit = H3.add_item(450, "helmet_repair_kit", 1.0)
+		local kit_used
+		ok_r, reason, kit_used = M3.repair_lens_with_toolkit()
+		check(ok_r == true and reason == "repaired" and kit_used == "helmet_repair_kit" and live_crack == 0,
+			"helmet_repair_kit repairs lens and returns (true, 'repaired', 'helmet_repair_kit')")
+		rkit._parent = nil
+
+		-- #266 #4(a): Crack on c_old (id=401), drop/sell c_old (cam_id -> nil), then buy brand-new Body 5 (id=405)
+		live_crack = 0.55
+		H3.set_time(2000)
+		H3.cbs.actor_on_update()
+		c_old._parent = nil
+		H3.cbs.actor_on_item_drop()
+		H3.set_time(3500)
+		H3.cbs.actor_on_update()
+		local c_new = H3.add_item(405, "zbc_bodycam_5", 1.0)
+		H3.cbs.actor_on_item_take()
+		H3.set_time(5000)
+		H3.cbs.actor_on_update()
+		check(M3.active_device_label() == "AXON BODY 5" and live_crack == 0,
+			"brand-new camera after dropping cracked camera starts with crack == 0 (no leak)")
+
+		-- #266 #4(c): Multi-camera ping-pong (pick cracked c_old back up with higher charge -> restores 0.55; switch back to c_new -> 0)
+		c_new._cond = 0.30
+		c_old._parent = 0
+		c_old._cond = 0.95
+		H3.cbs.actor_on_item_take()
+		H3.set_time(6500)
+		H3.cbs.actor_on_update()
+		check(M3.active_device_label() == "AXON BODY" and math.abs(live_crack - 0.55) < 1e-6,
+			"switching back to cracked camera restores its 0.55 crack instead of wiping it")
+
+		-- Save/load persistence of crack_by_id
+		local m_data = {}
+		H3.cbs.save_state(m_data)
+		c_old._cond = 0.20
+		c_new._cond = 0.90
+		H3.cbs.actor_on_item_take()
+		H3.set_time(8000)
+		H3.cbs.actor_on_update()
+		check(live_crack == 0, "switching back to uncracked Body 5 clears active crack")
+		-- Simulate reload where c_old is fuller again
+		c_old._cond = 0.99
+		c_new._cond = 0.20
+		H3.cbs.load_state(m_data)
+		H3.cbs.actor_on_net_destroy()
+		H3.cbs.actor_on_first_update()
+		check(math.abs(live_crack - 0.55) < 1e-6, "save_state/load_state preserves per-camera crack across reloads")
+	end
 end
 
 if failures > 0 then

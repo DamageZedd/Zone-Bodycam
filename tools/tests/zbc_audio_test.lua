@@ -11,7 +11,7 @@ local function check(cond, msg)
 end
 local function near(a, b, eps) return type(a) == "number" and math.abs(a - b) <= (eps or 1e-9) end
 
--- 1. Verify all 7 .ogg files exist, are non-empty, and have OggS magic bytes
+-- 1. Verify all 9 .ogg files exist, are non-empty, have OggS magic bytes, and carry a 24-byte X-Ray v3 comment chunk
 local ogg_names = {
 	"axon_start",
 	"axon_stop",
@@ -20,7 +20,27 @@ local ogg_names = {
 	"axon_low_batt",
 	"axon_mute",
 	"axon_mic_clip",
+	"axon_respond",
+	"axon_sync",
 }
+
+local function read_u32_le(s, pos)
+	local b1, b2, b3, b4 = s:byte(pos, pos + 3)
+	return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
+
+local function has_xray_v3_comment(data)
+	local tag_pos = data:find("\003vorbis", 1, true)
+	if not tag_pos then return false end
+	local vlen = read_u32_le(data, tag_pos + 7)
+	local ncom_pos = tag_pos + 11 + vlen
+	local ncom = read_u32_le(data, ncom_pos)
+	if ncom < 1 then return false end
+	local clen = read_u32_le(data, ncom_pos + 4)
+	if clen ~= 24 then return false end
+	local ver = read_u32_le(data, ncom_pos + 8)
+	return ver == 3
+end
 
 for _, name in ipairs(ogg_names) do
 	local path = "gamedata/sounds/zbc/" .. name .. ".ogg"
@@ -31,6 +51,7 @@ for _, name in ipairs(ogg_names) do
 		f:close()
 		check(type(data) == "string" and #data > 100, path .. " is non-empty (" .. tostring(data and #data) .. " bytes)")
 		check(data:sub(1, 4) == "OggS", path .. " has OggS magic bytes")
+		check(has_xray_v3_comment(data), path .. " contains 24-byte X-Ray v3 ogg-comment chunk")
 	end
 end
 
@@ -84,7 +105,13 @@ check(#played == 2 and played[2].path == "zbc\\axon_stop", "stop sound")
 check(A.on_event() == true, "on_event plays")
 check(#played == 3 and played[3].path == "zbc\\axon_event", "event sound")
 
-check(A.on_signal() == true, "on_signal plays")
+-- Event/Signal debounce (0.35s) prevents multi-pellet spam & duplicate on_signal+on_event
+check(A.on_event() == false, "immediate repeat on_event debounced")
+check(A.on_signal() == false, "immediate on_signal after on_event debounced")
+A.update(0.20, true, 80, 4, {})
+check(A.on_event() == false, "on_event still debounced at 0.20s")
+A.update(0.20, true, 80, 4, {})
+check(A.on_signal() == true, "on_signal plays after 0.35s debounce window")
 check(#played == 4 and played[4].path == "zbc\\axon_event", "signal uses axon_event")
 
 -- audio_beeps = false suppresses UI beeps
@@ -119,7 +146,7 @@ check(#played == 0, "interval beep does not fire before 120s")
 A.update(2, true, 80, 4, { audio_interval_beep = true })
 check(#played == 1 and played[1].path == "zbc\\axon_interval", "interval beep fires at 120s")
 
--- Low-battery threshold hysteresis (10%, 5%, reset > 15%)
+-- Low-battery threshold hysteresis (10%, 6% before 5% cutoff, reset > 15%)
 A.reset()
 played = {}
 A.update(1, true, 12, 4, {})
@@ -127,9 +154,11 @@ check(#played == 0, "no low_batt above 10%")
 A.update(1, true, 10, 4, {})
 check(#played == 1 and played[1].path == "zbc\\axon_low_batt", "low_batt chirps at 10%")
 A.update(1, true, 7, 4, {})
-check(#played == 1, "low_batt does not repeat between 10% and 5%")
+check(#played == 1, "low_batt does not repeat between 10% and 6%")
+A.update(1, true, 6, 4, {})
+check(#played == 2 and played[2].path == "zbc\\axon_low_batt", "low_batt critical chirps at 6% (reachable before 5% cutoff)")
 A.update(1, true, 5, 4, {})
-check(#played == 2 and played[2].path == "zbc\\axon_low_batt", "low_batt chirps at 5%")
+check(#played == 2, "low_batt does not repeat at 5% after 6% critical chirp")
 A.update(1, true, 2, 4, {})
 check(#played == 2, "low_batt does not repeat below 5%")
 

@@ -723,4 +723,85 @@
   <string id="ui_mcm_zone_bodycam_weapon_pos_depth_desc">
     <text>Отодвигает оружие от камеры (+) или приближает (-), в метрах.</text>
   </string>
+  <string id="st_zbc_ev_intel">
+    <text>Данные выгружены</text>
+  </string>
+  <string id="st_zbc_ev_squad_alert">
+    <text>Тревога отряда</text>
+  </string>
+  <string id="st_zbc_ev_high_tier">
+    <text>Опасная цель</text>
+  </string>
+  <string id="st_zbc_brief_title">
+    <text>Сводка Draft One</text>
+  </string>
+  <string id="st_zbc_brief_empty">
+    <text>Событий инцидента нет</text>
+  </string>
+  <string id="st_zbc_brief_unknown_loc">
+    <text>Неизвестный сектор</text>
+  </string>
+  <string id="st_zbc_brief_loc">
+    <text>МЕСТО</text>
+  </string>
+  <string id="st_zbc_brief_dur">
+    <text>ДЛИТ</text>
+  </string>
+  <string id="st_zbc_brief_shots">
+    <text>ВЫСТР</text>
+  </string>
+  <string id="st_zbc_brief_hits">
+    <text>ПОПАД</text>
+  </string>
+  <string id="st_zbc_brief_kills">
+    <text>УБИТО</text>
+  </string>
+  <string id="st_zbc_brief_mutant">
+    <text>МУТАНТ</text>
+  </string>
+  <string id="st_zbc_brief_sig">
+    <text>СИГН</text>
+  </string>
+  <string id="st_zbc_brief_ally_down">
+    <text>СОЮЗНИК ПАЛ</text>
+  </string>
+  <string id="st_zbc_brief_emission">
+    <text>ВЫБРОС</text>
+  </string>
+  <string id="st_zbc_brief_mute">
+    <text>БЕЗ ЗВУКА</text>
+  </string>
+  <string id="st_zbc_review_mode_live">
+    <text>[РЕЖИМ: ЭФИР]  TAB: НАЙДЕННЫЕ ЗАПИСИ (%d)</text>
+  </string>
+  <string id="st_zbc_review_mode_ff">
+    <text>[РЕЖИМ: НАЙДЕННАЯ ЗАПИСЬ %d/%d]  TAB: ЭФИР  [/]: ЗАПИСИ</text>
+  </string>
+  <string id="st_zbc_review_hint_ff">
+    <text>Tab: эфир  [/]: записи</text>
+  </string>
+  <string id="st_zbc_review_uploaded">
+    <text>[ВЫГРУЖЕНО]</text>
+  </string>
+  <string id="st_zbc_review_intel_tag">
+    <text>[ДАННЫЕ: %s RU]</text>
+  </string>
+  <string id="st_zbc_review_upload_hub">
+    <text>[U/Enter] Выгрузить (+%s RU)</text>
+  </string>
+  <string id="st_zbc_review_upload_field">
+    <text>[U/Enter] Выгрузка на базе</text>
+  </string>
+  <string id="st_zbc_review_upload_all">
+    <text>[X] Выгрузить все</text>
+  </string>
+  <string id="st_zbc_lens_repaired">
+    <text>Линза починена ремкомплектом.</text>
+  </string>
+  <string id="st_zbc_lens_no_kit">
+    <text>В инвентаре нет ремонтного набора.</text>
+  </string>
+  <string id="st_zbc_lens_not_cracked">
+    <text>Линза цела.</text>
+  </string>
 </string_table>

@@ -723,4 +723,85 @@
   <string id="ui_mcm_zone_bodycam_weapon_pos_depth_desc">
     <text>Pushes the weapon away from (+) or toward (-) the camera, in metres.</text>
   </string>
+  <string id="st_zbc_ev_intel">
+    <text>Intel uploaded</text>
+  </string>
+  <string id="st_zbc_ev_squad_alert">
+    <text>Squad alert</text>
+  </string>
+  <string id="st_zbc_ev_high_tier">
+    <text>High-tier contact</text>
+  </string>
+  <string id="st_zbc_brief_title">
+    <text>Draft One brief</text>
+  </string>
+  <string id="st_zbc_brief_empty">
+    <text>No incident events recorded</text>
+  </string>
+  <string id="st_zbc_brief_unknown_loc">
+    <text>Unknown sector</text>
+  </string>
+  <string id="st_zbc_brief_loc">
+    <text>LOC</text>
+  </string>
+  <string id="st_zbc_brief_dur">
+    <text>DUR</text>
+  </string>
+  <string id="st_zbc_brief_shots">
+    <text>SHOTS</text>
+  </string>
+  <string id="st_zbc_brief_hits">
+    <text>HITS</text>
+  </string>
+  <string id="st_zbc_brief_kills">
+    <text>KILLS</text>
+  </string>
+  <string id="st_zbc_brief_mutant">
+    <text>MUTANT</text>
+  </string>
+  <string id="st_zbc_brief_sig">
+    <text>SIG</text>
+  </string>
+  <string id="st_zbc_brief_ally_down">
+    <text>ALLY DOWN</text>
+  </string>
+  <string id="st_zbc_brief_emission">
+    <text>EMISSION</text>
+  </string>
+  <string id="st_zbc_brief_mute">
+    <text>MUTE</text>
+  </string>
+  <string id="st_zbc_review_mode_live">
+    <text>[MODE: LIVE FEED]  TAB: FOUND FOOTAGE (%d)</text>
+  </string>
+  <string id="st_zbc_review_mode_ff">
+    <text>[MODE: FOUND FOOTAGE %d/%d]  TAB: LIVE  [/]: TAPES</text>
+  </string>
+  <string id="st_zbc_review_hint_ff">
+    <text>Tab: feed  [/]: tapes</text>
+  </string>
+  <string id="st_zbc_review_uploaded">
+    <text>[UPLOADED]</text>
+  </string>
+  <string id="st_zbc_review_intel_tag">
+    <text>[INTEL: %s RU]</text>
+  </string>
+  <string id="st_zbc_review_upload_hub">
+    <text>[U/Enter] Upload (+%s RU)</text>
+  </string>
+  <string id="st_zbc_review_upload_field">
+    <text>[U/Enter] Upload at hub</text>
+  </string>
+  <string id="st_zbc_review_upload_all">
+    <text>[X] Upload all</text>
+  </string>
+  <string id="st_zbc_lens_repaired">
+    <text>Lens repaired with a repair kit.</text>
+  </string>
+  <string id="st_zbc_lens_no_kit">
+    <text>No repair or cleaning kit in your inventory.</text>
+  </string>
+  <string id="st_zbc_lens_not_cracked">
+    <text>The lens is not cracked.</text>
+  </string>
 </string_table>

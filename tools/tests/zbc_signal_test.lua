@@ -277,6 +277,29 @@ do
 	S2.load_state({})
 	check(S2.get_mode() == "rec" and not S2.is_muted() and not S2.is_manual_rec(),
 		"empty load_state resets to clean default")
+
+	-- Regression (#266 #6b): changing standby_mode on Title Menu before loading a save must NOT beep on spawn
+	local S3 = new_signal()
+	local m_buf = {}
+	S3.reset({ standby_mode = true })
+	S3.save_state(m_buf)
+
+	local S4 = new_signal()
+	local load_starts, load_stops = 0, 0
+	S4.set_callbacks({
+		on_rec_start = function() load_starts = load_starts + 1 end,
+		on_rec_stop  = function() load_stops = load_stops + 1 end,
+	})
+	S4.load_state(m_buf)
+	S4.update(0.1, 4, { standby_mode = false })
+	check(S4.get_mode() == "rec" and load_starts == 0 and load_stops == 0,
+		"first sync after load_state transitions silently without spurious beep")
+
+	-- Explicit sync_silent also suppresses transition callbacks, while later runtime toggles still fire
+	S4.sync_silent({ standby_mode = true })
+	check(S4.get_mode() == "buffer" and load_stops == 0, "sync_silent switches to buffer without firing on_rec_stop")
+	S4.update(0.1, 4, { standby_mode = false })
+	check(S4.get_mode() == "rec" and load_starts == 1, "subsequent runtime standby_mode toggle still fires on_rec_start")
 end
 
 if failures == 0 then

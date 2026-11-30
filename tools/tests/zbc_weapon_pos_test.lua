@@ -483,6 +483,155 @@ do
 	check(read("gamedata/configs/mod_system_zbc_weapon_pos.ltx") == nil, "no DLTX file shipped any more")
 end
 
+---------------------------------------------------------------------------------------------------
+-- 9. Regressions (#266 #1, #2, #9): INISYS_CACHE / ini_cache invalidation, WCT & 3DSS magnifier_switch
+--    on both backends, shared-HUD pool state (hud_state), 16x9-only aim fallback, and WP_KNIFE fallback
+---------------------------------------------------------------------------------------------------
+do
+	-- 9a. #266 #9: _16x9-only aim offsets on 4:3 (wide=false) + WP_KNIFE without aim offsets
+	local wp = load_wp()
+	local mod_ini = make_ini({
+		wpn_mod_hud = {
+			base_hud_offset_pos_16x9 = "0.01, -0.02, 0.03",
+			aim_hud_offset_pos_16x9  = "-0.05, 0.02, -0.01",
+			aim_hud_offset_rot_16x9  = "-0.01, 0.002, -0.004",
+		},
+		wpn_qm_knife_hud = {
+			base_hud_offset_pos_16x9 = "0.02, -0.01, 0.04",
+			base_hud_offset_rot_16x9 = "0.005, -0.003, 0.001",
+		},
+	})
+	local rd = function(sec, key) return mod_ini.lookup(sec, key) end
+	local op43, _, ap43, ar43 = wp.hud_values(rd, "wpn_mod_hud", false)
+	check(op43 ~= nil and vnear(ap43, { -0.05, 0.02, -0.01 }) and vnear(ar43, { -0.01, 0.002, -0.004 }),
+		"4:3 hud_values falls back to _16x9 aim offsets when plain aim keys are absent")
+	local s = { enabled = true, center = 1, lower = 0.03, depth = 0.01 }
+	local mod_lines = wp.ini_lines(rd, "wpn_mod_hud", s, true)
+	check(mod_lines ~= nil and #mod_lines >= 4, "ini_lines succeeds for _16x9-only HUD sections")
+
+	check(wp.hud_values(rd, "wpn_qm_knife_hud", true) == nil, "non-knife without aim offsets still returns nil")
+	local kop, korr, kap, kar = wp.hud_values(rd, "wpn_qm_knife_hud", true, "WP_KNIFE")
+	check(kop ~= nil and vnear(kap, kop) and vnear(kar, korr), "WP_KNIFE without aim offsets falls back ap,ar -> op,orr")
+	local kpos, krot = wp.target(rd, "wpn_qm_knife_hud", true, s, true, "WP_KNIFE")
+	check(vnear(kpos, { 0.02, -0.01 - 0.03, 0.04 + 0.01 }, 1e-6) and vnear(krot, { 0.005, -0.003, 0.001 }, 1e-6),
+		"WP_KNIFE applies lower and depth while preserving hip x and rot")
+	local klines = wp.ini_lines(rd, "wpn_qm_knife_hud", s, true, "WP_KNIFE")
+	check(klines ~= nil, "ini_lines succeeds for aimless WP_KNIFE")
+
+	-- 9b. #266 #1(a) & #1(b): INISYS_CACHE + ini_cache invalidation, WCT hook on memory backend,
+	--     push_adjust_slot5 on memory backend, and 3DSS magnifier_switch effective HUD sync
+	local g = make_game({})
+	g.sections.wpn_ak74_g33 = { class = "WP_AK74", hud = "wpn_ak74_g33_hud" }
+	g.sections.wpn_ak74_g33_hud = {
+		aim_hud_offset_pos_16x9 = "-0.072, 0.02, -0.03",
+		aim_hud_offset_rot_16x9 = "-0.015, 0.001, -0.008",
+	}
+	g.sections.wpn_qm_knife = { class = "WP_KNIFE", hud = "wpn_qm_knife_hud" }
+	g.sections.wpn_qm_knife_hud = { base_hud_offset_pos_16x9 = "0.02, -0.01, 0.04" }
+
+	local mag_on = false
+	g.env.magnifier_switch = {
+		get_effective_section = function(wpn)
+			if wpn and wpn:section() == "wpn_ak74" and mag_on then return "wpn_ak74_g33" end
+			return wpn and wpn:section() or nil
+		end,
+	}
+	g.env.INISYS_CACHE = {
+		wpn_ak74_hud = { base_hud_offset_pos_16x9 = "0, 0, 0" },
+		untouched_hud = { base_hud_offset_pos_16x9 = "1, 2, 3" },
+	}
+	g.env.ini_cache = {
+		[g.ini] = {
+			["wpn_ak74_hud&base_hud_offset_pos_16x9"] = "0, 0, 0",
+			["wpn_ak74_hud&base_hud_offset_rot_16x9"] = "0, 0, 0",
+			["untouched_hud&base_hud_offset_pos_16x9"] = "1, 2, 3",
+		},
+	}
+
+	g.callbacks.actor_on_first_update()
+	check(g.env.INISYS_CACHE.wpn_ak74_hud == nil, "write_ini clears INISYS_CACHE[hud]")
+	check(g.env.ini_cache[g.ini]["wpn_ak74_hud&base_hud_offset_pos_16x9"] == nil
+		and g.env.ini_cache[g.ini]["wpn_ak74_hud&base_hud_offset_rot_16x9"] == nil,
+		"write_ini clears ini_cache[ini_sys][hud&key] for written keys")
+	check(g.env.INISYS_CACHE.untouched_hud ~= nil and g.env.ini_cache[g.ini]["untouched_hud&base_hud_offset_pos_16x9"] == "1, 2, 3",
+		"unrelated INISYS_CACHE and ini_cache entries stay intact")
+	check(#g.vec_writes >= 2 and g.vec_writes[#g.vec_writes - 1][2] == 5 and near(g.vec_writes[#g.vec_writes - 1][3], -0.068),
+		"memory backend pushes slot 5 via hud_adjust.set_vector on apply")
+
+	-- WCT reset_wpn_hud on memory backend re-applies cur_target to slot 5
+	g.vec_writes = {}
+	check(g.wct.reset_wpn_hud("wpn_ak74") == "wct", "WCT hook runs on memory backend")
+	check(#g.vec_writes == 2 and near(g.vec_writes[1][3], -0.068) and near(g.vec_writes[1][4], -0.05),
+		"WCT hook on memory backend restores chest-cam slot 5 vector")
+
+	-- Flipping 3DSS magnifier on memory backend writes effective HUD ini + pushes new slot 5 vector
+	mag_on = true
+	g.vec_writes = {}
+	g.tick()
+	check(g.sections.wpn_ak74_g33_hud.base_hud_offset_pos_16x9 == "-0.072, -0.05, 0",
+		"3DSS effective HUD section written in system ini")
+	check(#g.vec_writes >= 2 and near(g.vec_writes[#g.vec_writes - 1][3], -0.072),
+		"3DSS flip pushes effective HUD chest-cam vector to slot 5")
+	mag_on = false
+	g.tick()
+
+	-- Aimless knife equipped on memory backend -> lowered, then restored on actor_on_net_destroy even while holding AK
+	local knife = {
+		_id = 55, _sec = "wpn_qm_knife", _state = 0,
+		id = function(self) return self._id end,
+		section = function(self) return self._sec end,
+		get_state = function(self) return self._state end,
+		build_hud = function() end,
+	}
+	g.held = knife
+	g.tick()
+	check(g.sections.wpn_qm_knife_hud.base_hud_offset_pos_16x9 == "0.02, -0.06, 0.04",
+		"aimless WP_KNIFE lowered in memory backend")
+	g.held = g.weapons.ak
+	g.tick()
+	g.callbacks.actor_on_net_destroy()
+	check(g.sections.wpn_qm_knife_hud.base_hud_offset_pos_16x9 == "0.02, -0.01, 0.04",
+		"aimless WP_KNIFE restored to exact original on net_destroy while holding another weapon")
+
+	-- 9c. #266 #2: Shared-HUD weapons (g_player_hud pools by hud section, not object id)
+	local gs = make_game({})
+	local pooled_hud = {}
+	gs.sections.wpn_ak74_alt = { class = "WP_AK74", hud = "wpn_ak74_hud" }
+	local ak_a = gs.weapons.ak
+	local ak_b = {
+		_id = 102, _sec = "wpn_ak74_alt", _state = 0,
+		id = function(self) return self._id end,
+		section = function(self) return self._sec end,
+		get_state = function(self) return self._state end,
+		build_hud = function() end,
+	}
+	gs.env.hud_adjust.remove_hud_model = function(sec)
+		gs.rebuilds[#gs.rebuilds + 1] = sec
+		local h = gs.ini.lookup(sec, "hud")
+		pooled_hud[h] = gs.ini.lookup(h, "base_hud_offset_pos_16x9") or "0,0,0"
+	end
+	gs.held = ak_a
+	gs.bodycam = true
+	gs.callbacks.actor_on_first_update()
+	check(vnear(gs.wp.parse_vec(pooled_hud.wpn_ak74_hud), { -0.068, -0.05, 0 }),
+		"shared HUD: Weapon A builds chest-cam pose in pool")
+
+	-- Switch to Weapon B (same hud) while bodycam is OFF -> pool rebuilt with orig
+	gs.bodycam = false
+	gs.held = ak_b
+	gs.tick()
+	check(vnear(gs.wp.parse_vec(pooled_hud.wpn_ak74_hud), { 0, 0, 0 }),
+		"shared HUD: Weapon B with bodycam off rebuilds shared pool to orig")
+
+	-- Switch back to Weapon A with bodycam ON -> must rebuild pool (must NOT skip because Weapon A was previously 'on')
+	local rb_before = #gs.rebuilds
+	gs.bodycam = true
+	gs.held = ak_a
+	gs.tick()
+	check(#gs.rebuilds == rb_before + 1 and vnear(gs.wp.parse_vec(pooled_hud.wpn_ak74_hud), { -0.068, -0.05, 0 }),
+		"shared HUD: switching back to Weapon A with bodycam on rebuilds shared pool to chest-cam pose")
+end
+
 if failures > 0 then
 	print(("zbc_weapon_pos_test: %d failure(s)"):format(failures))
 	os.exit(1)

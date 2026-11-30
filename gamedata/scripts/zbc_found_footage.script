@@ -10,9 +10,10 @@
 	save/load persistence.
 ]]
 
-local floor, min, max = math.floor, math.min, math.max
+local floor, min, max, sqrt = math.floor, math.min, math.max, math.sqrt
 
 MAX_RECORDS = 12
+MAX_RECOVERY_DIST = 25.0
 
 DEFAULT_CFG = {
 	enabled           = true,
@@ -21,6 +22,7 @@ DEFAULT_CFG = {
 	spawn_item        = true,
 	item_charge_min   = 0.12,
 	item_charge_max   = 0.45,
+	max_recovery_dist = MAX_RECOVERY_DIST,
 }
 
 HIGH_TECH_FACTIONS = {
@@ -494,8 +496,10 @@ function format_record_lines(rec)
 		local off = tonumber(ev.offset_s) or 0
 		local sign = off < 0 and "-" or "+"
 		local abs_off = math.abs(off)
-		lines[#lines + 1] = string.format("[%s00:%02d] %s  [%s] %s",
-			sign, abs_off, tostring(ev.clock or "00:00"), tostring(ev.tag or "EVENT"), tostring(ev.text or ""))
+		local mins = floor(abs_off / 60)
+		local secs = abs_off % 60
+		lines[#lines + 1] = string.format("[%s%02d:%02d] %s  [%s] %s",
+			sign, mins, secs, tostring(ev.clock or "00:00"), tostring(ev.tag or "EVENT"), tostring(ev.text or ""))
 	end
 	return lines
 end
@@ -616,6 +620,111 @@ local function read_game_timestamp()
 	return string.format("2012-05-01 %02d:%02d", h, m)
 end
 
+local MUTANT_SPECIES_MAP = {
+	{ "bloodsucker", "bloodsucker" },
+	{ "psysucker",   "psysucker" },
+	{ "chimera",     "chimera" },
+	{ "pseudogiant", "gigant" },
+	{ "gigant",      "gigant" },
+	{ "controller",  "controller" },
+	{ "burer",       "burer" },
+	{ "poltergeist", "poltergeist" },
+	{ "karlik",      "karlik" },
+	{ "snork",       "snork" },
+	{ "pseudodog",   "pseudodog" },
+	{ "psy_dog",     "psy_dog" },
+	{ "boar",        "boar" },
+	{ "flesh",       "flesh" },
+	{ "fracture",    "fracture" },
+	{ "lurker",      "lurker" },
+	{ "tushkano",    "tushkano" },
+	{ "cat",         "cat" },
+	{ "dog",         "dog" },
+	{ "zombie",      "zombie" },
+	{ "rat",         "rat" },
+}
+
+local ANOMALY_LABELS = {
+	{ "electr",    "ELECTRO ANOMALY" },
+	{ "witches",   "ELECTRO ANOMALY" },
+	{ "static",    "ELECTRO ANOMALY" },
+	{ "flash",     "ELECTRO ANOMALY" },
+	{ "zharka",    "BURNER ANOMALY" },
+	{ "flame",     "THERMAL ANOMALY" },
+	{ "thermal",   "THERMAL ANOMALY" },
+	{ "vapour",    "STEAM ANOMALY" },
+	{ "acid",      "CHEMICAL ANOMALY" },
+	{ "buzz",      "FRUIT PUNCH ANOMALY" },
+	{ "gravi",     "VORTEX ANOMALY" },
+	{ "mincer",    "WHIRLWIND ANOMALY" },
+	{ "mosquito",  "SPRINGBOARD ANOMALY" },
+	{ "psi",       "PSY FIELD" },
+	{ "psy",       "PSY FIELD" },
+	{ "radioact",  "RADIATION FIELD" },
+}
+
+function mutant_display_name(who, raw_sec)
+	local kind = nil
+	if who and dynamic_news_helper and type(dynamic_news_helper.GetMonsterDescription) == "function" then
+		local ok, k = pcall(dynamic_news_helper.GetMonsterDescription, who)
+		if ok and type(k) == "string" and k ~= "" then kind = k end
+	end
+	local sec = raw_sec
+	if (not sec or sec == "") and who and type(who.section) == "function" then
+		local ok, s = pcall(function() return who:section() end)
+		if ok and type(s) == "string" then sec = s end
+	end
+	if not kind and type(sec) == "string" and sec ~= "" then
+		local ls = string.lower(sec)
+		for i = 1, #MUTANT_SPECIES_MAP do
+			if ls:find(MUTANT_SPECIES_MAP[i][1], 1, true) then
+				kind = MUTANT_SPECIES_MAP[i][2]
+				break
+			end
+		end
+	end
+	if kind then
+		local key = "st_zbc_mutant_" .. kind
+		if game and game.translate_string then
+			local tr = game.translate_string(key)
+			if type(tr) == "string" and tr ~= "" and tr ~= key then
+				return tr
+			end
+		end
+		if kind == "gigant" then return "Pseudogiant" end
+		return (kind:gsub("_", " "))
+	end
+	if type(sec) == "string" and sec ~= "" then
+		local cleaned = sec:gsub("^m_", "")
+			:gsub("_weak$", ""):gsub("_normal$", ""):gsub("_strong$", "")
+			:gsub("_red$", ""):gsub("_black$", ""):gsub("_white$", "")
+			:gsub("_", " ")
+		return cleaned
+	end
+	return "MUTANT"
+end
+
+function anomaly_display_name(raw_sec)
+	if type(raw_sec) == "string" and raw_sec ~= "" then
+		local ls = string.lower(raw_sec)
+		for i = 1, #ANOMALY_LABELS do
+			if ls:find(ANOMALY_LABELS[i][1], 1, true) then
+				return ANOMALY_LABELS[i][2]
+			end
+		end
+	end
+	return "ANOMALY"
+end
+
+local function is_anomaly_killer(who, sec)
+	if not who then return false end
+	if IsAnomaly and IsAnomaly(who) then return true end
+	if type(sec) == "string" and string.lower(sec):find("^zone_") then
+		return true
+	end
+	return false
+end
+
 local function read_npc_info(npc, who)
 	if not npc then return nil end
 	local is_stalker = (type(npc) == "table" and npc.is_stalker ~= false)
@@ -631,12 +740,17 @@ local function read_npc_info(npc, who)
 
 	local cause, cause_kind = nil, "unknown"
 	if who then
-		if IsMonster and IsMonster(who) then
+		local who_sec = (type(who.section) == "function" and who:section()) or (type(who.section) == "string" and who.section) or nil
+		if is_anomaly_killer(who, who_sec) then
+			cause_kind = "anomaly"
+			cause = anomaly_display_name(who_sec)
+		elseif IsMonster and IsMonster(who) then
 			cause_kind = "mutant"
-			cause = (who.section and who:section()) or "mutant"
+			cause = mutant_display_name(who, who_sec)
 		elseif IsStalker and IsStalker(who) then
 			cause_kind = "combat"
-			cause = (who.character_community and who:character_community()) or "hostile"
+			local comm = (who.character_community and who:character_community()) or nil
+			cause = comm and faction_display_name(comm) or "HOSTILE"
 		elseif type(who) == "table" then
 			cause_kind = who.cause_kind or "combat"
 			cause = who.cause or who.name
@@ -672,16 +786,64 @@ local function spawn_scavenged_item(npc, rec, cfg, seed)
 	if alife and npc and npc.position and npc.level_vertex_id and npc.game_vertex_id and npc.id then
 		local sim = alife()
 		if sim and sim.create then
-			local ok, se_obj = pcall(function()
+			local ok = pcall(function()
 				return sim:create(rec.item_section, npc:position(), npc:level_vertex_id(), npc:game_vertex_id(), npc:id())
 			end)
-			if ok and se_obj and se_obj.set_condition then
-				pcall(function() se_obj:set_condition(charge) end)
-			end
 			return ok
 		end
 	end
 	return false
+end
+
+local function obj_pos(obj)
+	if not obj then return nil end
+	if type(obj.position) == "function" then
+		local ok, p = pcall(function() return obj:position() end)
+		if ok and p then return p end
+	elseif type(obj.position) == "table" then
+		return obj.position
+	elseif type(obj.pos) == "table" then
+		return obj.pos
+	end
+	return nil
+end
+
+local function dist_between(a, b)
+	if not a or not b then return nil end
+	if type(a.distance_to) == "function" then
+		local ok, d = pcall(function() return a:distance_to(b) end)
+		if ok and tonumber(d) then return tonumber(d) end
+	end
+	local ax, ay, az = tonumber(a.x), tonumber(a.y) or 0, tonumber(a.z)
+	local bx, by, bz = tonumber(b.x), tonumber(b.y) or 0, tonumber(b.z)
+	if not ax or not az or not bx or not bz then return nil end
+	local dx, dy, dz = ax - bx, ay - by, az - bz
+	return sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+local function can_recover_from_death(npc, who, cfg)
+	if cfg and cfg.skip_proximity == true then return true end
+	local actor = db and db.actor
+	if not actor then return true end -- headless test without db.actor
+
+	local actor_id = (type(actor.id) == "function" and actor:id()) or actor.id
+	if who and actor_id ~= nil then
+		local who_id = (type(who.id) == "function" and who:id()) or who.id
+		if who_id ~= nil and who_id == actor_id then
+			return true
+		end
+	end
+
+	local apos = obj_pos(actor)
+	local npos = obj_pos(npc)
+	if apos and npos then
+		local d = dist_between(apos, npos)
+		local max_d = tonumber(cfg and cfg.max_recovery_dist) or MAX_RECOVERY_DIST
+		if d and d > max_d then
+			return false
+		end
+	end
+	return true
 end
 
 -- Main death hook. Pure-logic friendly: accepts mock `npc` tables and `cfg` overrides (including `cfg.roll`).
@@ -691,6 +853,8 @@ function on_npc_death(npc, who, cfg)
 
 	local info = read_npc_info(npc, who)
 	if not info then return nil end
+
+	if not can_recover_from_death(npc, who, c) then return nil end
 
 	local chance = drop_chance_for_faction(info.faction, c)
 	if chance <= 0 then return nil end

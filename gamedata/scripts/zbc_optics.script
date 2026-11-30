@@ -136,6 +136,7 @@ end
 
 local bus_token = nil     -- nil: untried, false: unavailable, userdata/handle: registered token
 local sent_cache = nil    -- { x, y, z, w }
+local last_sent  = nil    -- preserved across clear_send_cache() so on_repair() updates live behind pause/MCM menu
 
 local function bus_ready()
 	if bus_token == nil then
@@ -167,6 +168,11 @@ local function send_optics(x, y, z, w)
 		sent_cache = { x, y, z, w }
 	else
 		c[1], c[2], c[3], c[4] = x, y, z, w
+	end
+	if not last_sent then
+		last_sent = { x, y, z, w }
+	else
+		last_sent[1], last_sent[2], last_sent[3], last_sent[4] = x, y, z, w
 	end
 	shader_bus.set(bus_token, x, y, z, w)
 	return true
@@ -209,6 +215,7 @@ function reset()
 	was_indoors       = nil
 	last_outdoor_rain = 0
 	sent_cache        = nil
+	last_sent         = nil
 end
 
 function zero()
@@ -319,8 +326,13 @@ end
 -- Clears persistent lens crack when the bodycam is repaired.
 function on_repair()
 	crack = 0
-	if bus_token and bus_token ~= false and sent_cache then
-		send_optics(sent_cache[1], sent_cache[2], sent_cache[3], 0)
+	if bus_ready() then
+		local prev = sent_cache or last_sent
+		if prev then
+			send_optics(prev[1], prev[2], prev[3], 0)
+		else
+			send_optics(clamp01(blowout), clamp01(chroma_out), clamp01(condensation), 0)
+		end
 	end
 	return 0
 end

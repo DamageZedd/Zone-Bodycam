@@ -9,7 +9,7 @@
 
 	Public API (wired in Phase 2 by integrator):
 	  update(dt, is_aiming, is_reloading, has_flex_pov, electro_prox, thermal_prox, osd_tag_str, cfg) -> x, y, z, w
-	  detect_anomaly_proximity(actor) -> electro_prox, thermal_prox
+	  detect_anomaly_proximity(actor, cfg, force) -> electro_prox, thermal_prox
 	  encode_osd_tag(tag_str) -> 0..5
 	  classify_anomaly(sec_or_name) -> "electro" | "thermal" | nil
 	  zero() / reset() / clear_send_cache() / get_state()
@@ -44,11 +44,12 @@ OSD_TAGS = {
 	ALERT  = 5,
 }
 
--- Anomaly proximity detection ranges (metres)
+-- Anomaly proximity detection ranges (metres) & scan throttle (seconds)
 ELECTRO_RANGE = 10.0
 ELECTRO_INNER = 2.0
 THERMAL_RANGE = 9.0
 THERMAL_INNER = 1.8
+SCAN_INTERVAL = 0.33   -- ~3 Hz proximity scan throttle
 
 -- Occlusion & anomaly smoothing constants (seconds)
 local OCC_AIM_TARGET    = 0.78   -- rifle stock / arm rise during ADS
@@ -132,7 +133,9 @@ function classify_anomaly(sec_or_name)
 	if type(sec_or_name) ~= "string" or sec_or_name == "" then return nil end
 	local s = string.lower(sec_or_name)
 	-- Ignore benign campfires / non-anomaly space restrictors
-	if s:find("campfire", 1, true) or s:find("camp_zone", 1, true) then
+	if s:find("campfire", 1, true)
+	or s:find("camp_zone", 1, true)
+	or s:find("zone_flame_small", 1, true) then
 		return nil
 	end
 	if s:find("electr", 1, true)
@@ -140,6 +143,8 @@ function classify_anomaly(sec_or_name)
 	or s:find("tesla", 1, true)
 	or s:find("spark", 1, true)
 	or s:find("pulse", 1, true)
+	or s:find("zone_mine_static", 1, true)
+	or s:find("zone_mine_flash", 1, true)
 	or s:find("af_flash", 1, true)
 	or s:find("af_moonlight", 1, true)
 	or s:find("af_dummy_battery", 1, true) then
@@ -150,6 +155,7 @@ function classify_anomaly(sec_or_name)
 	or s:find("burner", 1, true)
 	or s:find("fireball", 1, true)
 	or s:find("steam", 1, true)
+	or s:find("vapour", 1, true)
 	or s:find("flame", 1, true)
 	or s:find("af_cristall", 1, true)
 	or s:find("af_drops", 1, true)
@@ -160,34 +166,76 @@ function classify_anomaly(sec_or_name)
 	return nil
 end
 
+local function idx_get(obj, key)
+	return obj[key]
+end
+
+local function safe_prop(obj, key)
+	if obj == nil then return nil end
+	local t = type(obj)
+	if t == "table" then
+		return obj[key]
+	elseif t == "userdata" then
+		local ok, v = pcall(idx_get, obj, key)
+		if ok then return v end
+	end
+	return nil
+end
+
+-- Anomaly's db.anomaly_by_name stores anomaly_zone_binder instances whose Lua type is "userdata",
+-- while game_object entries in db.zone_by_name expose .object as an inventory lookup method (function).
+-- Unwrap .object for both "table" and "userdata" binders, ignoring function-valued .object methods.
+local function unwrap_entry(entry)
+	if entry == nil then return nil end
+	local inner = safe_prop(entry, "object")
+	if inner ~= nil and type(inner) ~= "function" then
+		return inner
+	end
+	return entry
+end
+
 local function safe_pos(obj)
-	if not obj then return nil end
-	if type(obj.position) == "function" then
-		local ok, p = pcall(obj.position, obj)
+	local fn = safe_prop(obj, "position")
+	if type(fn) == "function" then
+		local ok, p = pcall(fn, obj)
 		if ok and p then return p end
-	elseif type(obj.position) == "table" then
-		return obj.position
+	elseif type(fn) == "table" or type(fn) == "userdata" then
+		return fn
 	end
 	return nil
 end
 
 local function safe_str_method(obj, method)
-	if not obj or type(obj[method]) ~= "function" then return nil end
-	local ok, v = pcall(obj[method], obj)
+	local fn = safe_prop(obj, method)
+	if type(fn) ~= "function" then return nil end
+	local ok, v = pcall(fn, obj)
 	if ok and type(v) == "string" then return v end
+	return nil
+end
+
+local function safe_id(obj)
+	local fn = safe_prop(obj, "id")
+	if type(fn) == "function" then
+		local ok, id = pcall(fn, obj)
+		if ok and type(id) == "number" then return id end
+	elseif type(fn) == "number" then
+		return fn
+	end
 	return nil
 end
 
 local function pos_dist(a, b)
 	if not (a and b) then return nil end
-	if type(a.distance_to) == "function" then
-		local ok, d = pcall(a.distance_to, a, b)
+	local dist_fn = safe_prop(a, "distance_to")
+	if type(dist_fn) == "function" then
+		local ok, d = pcall(dist_fn, a, b)
 		if ok and type(d) == "number" and d == d then return d end
 	end
-	if type(a.x) == "number" and type(b.x) == "number" then
-		local dx = a.x - b.x
-		local dy = (a.y or 0) - (b.y or 0)
-		local dz = (a.z or 0) - (b.z or 0)
+	local ax, bx = safe_prop(a, "x"), safe_prop(b, "x")
+	if type(ax) == "number" and type(bx) == "number" then
+		local dx = ax - bx
+		local dy = (safe_prop(a, "y") or 0) - (safe_prop(b, "y") or 0)
+		local dz = (safe_prop(a, "z") or 0) - (safe_prop(b, "z") or 0)
 		return sqrt(dx * dx + dy * dy + dz * dz)
 	end
 	return nil
@@ -198,11 +246,39 @@ local function prox_from_dist(d, range, inner)
 	return clamp01((range - d) / max(range - inner, 0.1))
 end
 
-local function scan_table(tbl, apos, require_zone_prefix, scale)
+local function current_level_name()
+	if type(level) == "table" and type(level.name) == "function" then
+		local ok, n = pcall(level.name)
+		if ok and type(n) == "string" and n ~= "" then return n end
+	end
+	return nil
+end
+
+local function is_anomaly_disabled(id, dyn_lvl, dao_lvl)
+	if id == nil then return false end
+	if dyn_lvl and dyn_lvl[id] == false then
+		return true
+	end
+	if dao_lvl then
+		local props = type(dao_lvl.anomalies_properties) == "table" and dao_lvl.anomalies_properties[id] or nil
+		if dao_lvl.disabled == true and props ~= nil then
+			return true
+		end
+		if type(dao_lvl.disabled) == "table" and dao_lvl.disabled[id] then
+			return true
+		end
+		if type(props) == "table" and props.active == false then
+			return true
+		end
+	end
+	return false
+end
+
+local function scan_table(tbl, apos, require_zone_prefix, scale, dyn_lvl, dao_lvl)
 	local el, th = 0, 0
 	if type(tbl) ~= "table" then return el, th end
 	for key, entry in pairs(tbl) do
-		local obj = (type(entry) == "table" and entry.object) or entry
+		local obj = unwrap_entry(entry)
 		if obj then
 			local sec  = safe_str_method(obj, "section")
 			local name = safe_str_method(obj, "name") or (type(key) == "string" and key or nil)
@@ -215,7 +291,7 @@ local function scan_table(tbl, apos, require_zone_prefix, scale)
 			end
 			if allowed then
 				local kind = classify_anomaly(sec) or classify_anomaly(name)
-				if kind then
+				if kind and not ((dyn_lvl or dao_lvl) and is_anomaly_disabled(safe_id(obj), dyn_lvl, dao_lvl)) then
 					local opos = safe_pos(obj)
 					local d = pos_dist(opos, apos)
 					if d then
@@ -234,19 +310,59 @@ local function scan_table(tbl, apos, require_zone_prefix, scale)
 	return el, th
 end
 
--- Safe Anomaly helper: scans nearby anomaly zones (and artefacts if exposed) and returns (electro_prox, thermal_prox) in 0..1.
+local sim_clock      = 0
+local last_scan_time = nil
+local cached_electro = 0
+local cached_thermal = 0
+
+local function scan_clock_s(fallback)
+	if type(time_global) == "function" then
+		local ok, ms = pcall(time_global)
+		if ok and type(ms) == "number" and ms == ms then
+			return ms * 0.001
+		end
+	end
+	return fallback
+end
+
+-- Safe Anomaly helper: scans nearby anomaly zones at ~3 Hz (0.33 s cache) and returns (electro_prox, thermal_prox) in 0..1.
+-- Skips immediately when cfg disables anomaly_artifacts / lens / mod.
+-- Optional `force` (or reset()) bypasses the throttle cache (useful in unit tests).
 -- Always returns (0, 0) cleanly in headless environments or when actor / db is unavailable.
-function detect_anomaly_proximity(actor)
+function detect_anomaly_proximity(actor, cfg, force)
+	if type(cfg) == "boolean" and force == nil then
+		force, cfg = cfg, nil
+	end
+	if type(cfg) == "table" and (cfg.enabled == false or cfg.lens_enabled == false or cfg.anomaly_artifacts == false) then
+		cached_electro, cached_thermal = 0, 0
+		return 0, 0
+	end
 	if not actor then return 0, 0 end
 	local apos = safe_pos(actor)
 	if not apos then return 0, 0 end
 	if type(db) ~= "table" then return 0, 0 end
 
-	local el1, th1 = scan_table(db.anomaly_by_name, apos, false, 1.0)
-	local el2, th2 = scan_table(db.zone_by_name,    apos, true,  1.0)
-	local el3, th3 = scan_table(db.artefacts,       apos, false, 0.45)
+	local now = scan_clock_s(sim_clock or 0)
+	if not force and last_scan_time ~= nil then
+		local elapsed = now - last_scan_time
+		if elapsed >= 0 and elapsed < SCAN_INTERVAL then
+			return cached_electro, cached_thermal
+		end
+	end
 
-	return clamp01(max(el1, el2, el3)), clamp01(max(th1, th2, th3))
+	local lvl     = current_level_name()
+	local dyn_lvl = lvl and type(bind_anomaly_field) == "table" and type(bind_anomaly_field.dyn_anomalies) == "table"
+		and bind_anomaly_field.dyn_anomalies[lvl] or nil
+	local dao_lvl = lvl and type(drx_da_main) == "table" and type(drx_da_main.updated_anomaly_levels) == "table"
+		and drx_da_main.updated_anomaly_levels[lvl] or nil
+
+	local el1, th1 = scan_table(db.anomaly_by_name, apos, false, 1.0, dyn_lvl, dao_lvl)
+	local el2, th2 = scan_table(db.zone_by_name,    apos, true,  1.0, dyn_lvl, dao_lvl)
+
+	cached_electro = clamp01(max(el1, el2))
+	cached_thermal = clamp01(max(th1, th2))
+	last_scan_time = now
+	return cached_electro, cached_thermal
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -299,7 +415,6 @@ end
 -- Internal state
 ---------------------------------------------------------------------------------------------------
 
-local sim_clock        = 0
 local chest_occ        = 0
 local electro_level    = 0
 local electro_spike    = 0
@@ -315,6 +430,9 @@ local last_tag_code    = 0
 
 function reset()
 	sim_clock        = 0
+	last_scan_time   = nil
+	cached_electro   = 0
+	cached_thermal   = 0
 	chest_occ        = 0
 	electro_level    = 0
 	electro_spike    = 0

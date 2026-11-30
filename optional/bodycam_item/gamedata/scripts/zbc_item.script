@@ -15,9 +15,19 @@ FLEX_POV_SECTION  = "zbc_flex_pov"
 FLEX_POV_LABEL    = "AXON FLEX POV"
 FLEX_POV_MIN_TIER = 4
 REPAIR_KIT_SECTIONS = {
-	itm_basickit    = true,
-	itm_advancedkit = true,
-	itm_expertkit   = true,
+	itm_basickit         = true,
+	itm_advancedkit      = true,
+	itm_expertkit        = true,
+	itm_gunsmith_toolkit = true,
+	itm_outfit_toolkit   = true,
+	helmet_repair_kit    = true,
+	light_repair_kit     = true,
+	medium_repair_kit    = true,
+	heavy_repair_kit     = true,
+	exo_repair_kit       = true,
+	armor_repair_fa      = true,
+	partskit_tool        = true,
+	solvent              = true,
 }
 
 CAMERA_ORDER = {
@@ -162,6 +172,10 @@ local last_charge_id = nil   -- the active camera at the previous look
 local exact_id = nil         -- camera whose exact (double) charge is kept, see base_charge
 local exact_charge = nil
 local exact_written = nil    -- the condition the item held right after our last write
+local ready = false          -- true once inventory has been scanned for the active actor session
+local crack_by_id = {}       -- camera id -> persistent lens crack severity (0..1)
+local active_crack_id = nil  -- last valid camera id whose crack state was synced with zbc_optics
+local loaded_cracks = false  -- true when load_state populated crack_by_id / active_crack_id
 
 local function crit_of(sec)
 	return (sec and crit_by_sec[sec]) or crit_charge
@@ -259,11 +273,14 @@ local function scan()
 	return inserted
 end
 
--- message and a short vanilla beep (the RF detector's)
+-- message and a short vanilla beep (fallback only when zbc_audio is absent)
 local beep = nil
 function low_battery_alert()
 	if actor_menu and actor_menu.set_msg then
 		actor_menu.set_msg(1, game.translate_string("st_zbc_bodycam_item_low"), 4)
+	end
+	if zbc_audio and type(rawget(zbc_audio, "update")) == "function" then
+		return true
 	end
 	local ok = pcall(function()
 		beep = beep or sound_object("detectors\\RF\\beep_02")
@@ -272,7 +289,35 @@ function low_battery_alert()
 	return ok
 end
 
+local function optics_get_crack()
+	if zbc_optics and type(rawget(zbc_optics, "get_crack")) == "function" then
+		local ok, v = pcall(zbc_optics.get_crack)
+		if ok and type(v) == "number" and v == v then return v end
+	end
+	return nil
+end
+
+local function optics_apply_crack(v)
+	if not zbc_optics then return end
+	v = tonumber(v) or 0
+	if v > 0 and type(rawget(zbc_optics, "set_crack")) == "function" then
+		pcall(zbc_optics.set_crack, v)
+	elseif v <= 0 and type(rawget(zbc_optics, "on_repair")) == "function" then
+		pcall(zbc_optics.on_repair)
+	end
+end
+
+function clear_all_cracks()
+	crack_by_id = {}
+end
+
 local function refresh(now, silent)
+	if active_crack_id ~= nil and cam_id == active_crack_id then
+		local live_c = optics_get_crack()
+		if live_c ~= nil then
+			crack_by_id[active_crack_id] = (live_c > 0) and live_c or nil
+		end
+	end
 	local prev_obj = carried_cam()
 	local prev_sec = prev_obj and prev_obj:section()
 	local inserted = nil
@@ -312,9 +357,18 @@ local function refresh(now, silent)
 		inserted = cam_def and cam_def.hud
 	end
 	if cam_id and charge then seen_charge[cam_id] = charge end
-	if not silent and cam_id and last_charge_id and cam_id ~= last_charge_id then
-		if zbc_optics and type(rawget(zbc_optics, "on_repair")) == "function" then
-			zbc_optics.on_repair()
+	if cam_id then
+		if active_crack_id == nil then
+			active_crack_id = cam_id
+			local live_c = optics_get_crack()
+			if crack_by_id[cam_id] ~= nil then
+				optics_apply_crack(crack_by_id[cam_id])
+			elseif live_c ~= nil and live_c > 0 then
+				crack_by_id[cam_id] = live_c
+			end
+		elseif cam_id ~= active_crack_id then
+			active_crack_id = cam_id
+			optics_apply_crack(crack_by_id[cam_id] or 0)
 		end
 	end
 	if anim and inserted and not silent then anim.request("insert", now, inserted) end
@@ -322,56 +376,105 @@ local function refresh(now, silent)
 	return obj
 end
 
+local function ensure_ready()
+	if ready then return end
+	if not (db and type(db) == "table" and rawget(db, "actor") ~= nil) then return end
+	if type(time_global) ~= "function" then return end
+	ready = true
+	load_settings()
+	last_t = nil
+	next_scan = 0
+	flex_pov_id = nil
+	cam_charged = false
+	warned_low = 0
+	seen_charge, last_charge_id = {}, nil
+	exact_id, exact_charge, exact_written = nil, nil, nil
+	local had_loaded_cracks = loaded_cracks
+	if not had_loaded_cracks then
+		crack_by_id, active_crack_id = {}, nil
+	end
+	loaded_cracks = false
+	if zbc_item_anim then zbc_item_anim.reset() end
+	refresh(time_global(), true)
+	if had_loaded_cracks and cam_id then
+		active_crack_id = cam_id
+		optics_apply_crack(crack_by_id[cam_id] or 0)
+	end
+	warned_dead = not cam_charged    -- no "battery dead" message for a camera that was already dead
+end
+
 -- the power gate for zbc_bodycam.script: off while a battery-insert animation has not yet put the
 -- camera back on the chest
 function has_power()
+	if not ready then ensure_ready() end
 	if cam_charged and zbc_item_anim and zbc_item_anim.holding_power() then return false end
 	return cam_charged
 end
 
 -- the overlay's battery gauge (zbc_bodycam.script): charge 0..1 of the carried camera, nil without one
 function battery_level()
+	if not ready then ensure_ready() end
 	local obj = carried_cam()
 	return obj and obj:condition() or nil
 end
 
--- true when carrying the Axon Flex POV mount alongside an active Body 4 or Body 5 camera (tier >= 4)
+-- true when carrying the Axon Flex POV mount alongside an active Body 4 or Body 5 camera (tier >= 4),
+-- or any active camera when MCM generation limits (tier_limits) are turned off
 function has_flex_pov()
+	if not ready then ensure_ready() end
 	if not carried_flex_pov() then return false end
 	local obj = carried_cam()
 	local def = obj and CAMERAS[obj:section()]
-	return (def and def.gen >= FLEX_POV_MIN_TIER) and true or false
+	if not def then return false end
+	return (not tier_limits or def.gen >= FLEX_POV_MIN_TIER) and true or false
 end
 
 function is_repair_kit(sec)
 	if type(sec) ~= "string" or #sec == 0 then return false end
 	if REPAIR_KIT_SECTIONS[sec] then return true end
-	if sec:match("^cleaning_kit_") then return true end
+	if sec:match("^cleaning_kit_") or sec:match("^toolkit_") or sec:match("^itm_repairkit_tier_")
+		or sec:match("^glue_") or sec:match("^gun_oil") then
+		return true
+	end
+	if ini_sys and type(ini_sys.r_string_ex) == "function" then
+		local ok_rt, rt = pcall(ini_sys.r_string_ex, ini_sys, sec, "repair_type")
+		if ok_rt and type(rt) == "string" and rt ~= "" then return true end
+		local ok_kd, kd = pcall(ini_sys.r_string_ex, ini_sys, sec, "kind")
+		if ok_kd and (kd == "i_repair" or (kd == "i_kit" and not sec:find("drug") and not sec:find("ammo") and not sec:find("cook"))) then
+			return true
+		end
+	end
 	return false
 end
 
 function repair_lens_with_toolkit(actor)
-	actor = actor or (db and db.actor)
-	if not (actor and actor.iterate_inventory) then return false end
-	local found = false
+	actor = actor or (db and type(db) == "table" and rawget(db, "actor"))
+	if not (actor and actor.iterate_inventory) then return false, "no_actor" end
+	if not (zbc_optics and type(rawget(zbc_optics, "on_repair")) == "function") then
+		return false, "no_optics"
+	end
+	local cur_c = optics_get_crack()
+	if cur_c ~= nil and cur_c <= 0 then
+		return false, "not_cracked"
+	end
+	local found_sec = nil
 	actor:iterate_inventory(function(_, obj)
-		if found then return end
+		if found_sec then return end
 		local sec = obj and obj:section()
 		if is_repair_kit(sec) then
-			found = true
+			found_sec = sec
 		end
 	end, actor)
-	if not found then return false end
-	if zbc_optics and type(rawget(zbc_optics, "on_repair")) == "function" then
-		zbc_optics.on_repair()
-		return true
-	end
-	return false
+	if not found_sec then return false, "no_kit" end
+	zbc_optics.on_repair()
+	if cam_id then crack_by_id[cam_id] = nil end
+	return true, "repaired", found_sec
 end
 
 -- the overlay's default device label (zbc_bodycam.script): generation label of the carried camera,
 -- overridden to "AXON FLEX POV" when carrying zbc_flex_pov with Body 4 or Body 5, nil without a camera
 function active_device_label()
+	if not ready then ensure_ready() end
 	local obj = carried_cam()
 	local def = obj and CAMERAS[obj:section()]
 	if not def then return nil end
@@ -388,6 +491,7 @@ function tier_of(sec, limits_on)
 end
 
 function active_tier()
+	if not ready then ensure_ready() end
 	local obj = carried_cam()
 	return tier_of(obj and obj:section(), tier_limits)
 end
@@ -415,21 +519,59 @@ local function actor_on_update()
 	if zbc_item_anim then zbc_item_anim.update(now, obj ~= nil) end
 end
 
+local function save_state(m_data)
+	if type(m_data) ~= "table" then return end
+	if active_crack_id ~= nil and cam_id == active_crack_id then
+		local live_c = optics_get_crack()
+		if live_c ~= nil then
+			crack_by_id[active_crack_id] = (live_c > 0) and live_c or nil
+		end
+	end
+	local copy = {}
+	for id, c in pairs(crack_by_id) do
+		if type(id) == "number" and type(c) == "number" and c > 0 then
+			copy[id] = c
+		end
+	end
+	m_data.zbc_item_cracks = {
+		by_id     = copy,
+		active_id = active_crack_id,
+	}
+end
+
+local function load_state(m_data)
+	crack_by_id = {}
+	active_crack_id = nil
+	local d = type(m_data) == "table" and m_data.zbc_item_cracks
+	if type(d) == "table" then
+		loaded_cracks = true
+		if type(d.by_id) == "table" then
+			for id, c in pairs(d.by_id) do
+				if type(id) == "number" and type(c) == "number" and c == c and c > 0 then
+					crack_by_id[id] = math.min(c, 1)
+				end
+			end
+		end
+		if type(d.active_id) == "number" then
+			active_crack_id = d.active_id
+		end
+	else
+		loaded_cracks = false
+	end
+end
+
 local function actor_on_first_update()
-	load_settings()
-	last_t = nil
-	next_scan = 0
-	flex_pov_id = nil
-	cam_charged = false
-	warned_low = 0
-	seen_charge, last_charge_id = {}, nil
-	exact_id, exact_charge, exact_written = nil, nil, nil
-	if zbc_item_anim then zbc_item_anim.reset() end
-	refresh(time_global(), true)
-	warned_dead = not cam_charged    -- no "battery dead" message for a camera that was already dead
+	if ready then return end
+	ensure_ready()
 end
 
 local function actor_on_net_destroy()
+	ready = false
+	last_t = nil
+	next_scan = 0
+	cam_id = nil
+	flex_pov_id = nil
+	cam_charged = false
 	if zbc_item_anim then zbc_item_anim.reset() end
 end
 
@@ -451,6 +593,8 @@ function on_game_start()
 	else
 		printf("! [Zone Bodycam] bodycam item: zbc_bodycam.script not found, the item component needs the base mod")
 	end
+	RegisterScriptCallback("save_state", save_state)
+	RegisterScriptCallback("load_state", load_state)
 	RegisterScriptCallback("actor_on_first_update", actor_on_first_update)
 	RegisterScriptCallback("actor_on_update", actor_on_update)
 	RegisterScriptCallback("actor_on_net_destroy", actor_on_net_destroy)

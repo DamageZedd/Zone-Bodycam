@@ -41,17 +41,27 @@ local function parse_ltx(s)
 end
 
 local ITEMS    = "optional/bodycam_item/gamedata/configs/items/items/items_zbc_bodycam.ltx"
+local FLEX_LTX = "optional/bodycam_item/gamedata/configs/items/items/items_zbc_flex_pov.ltx"
 local ATLAS    = "optional/bodycam_item/gamedata/textures/ui/ui_icon_zbc_bodycam.dds"
 local HD_PATCH = "optional/bodycam_item_hd_icons/gamedata/configs/mod_system_zbc_bodycam_hd_icons.ltx"
 local HD_ATLAS = "optional/bodycam_item_hd_icons/gamedata/textures/ui/ui_icon_zbc_bodycam_hd.dds"
 
 -- camera -> atlas column, same order in both atlases (make_item_textures.py ATLAS_SLOTS / ATLAS_1X1_X)
 local COLS = { zbc_bodycam_item = 0, zbc_bodycam_1 = 1, zbc_bodycam_2 = 2, zbc_bodycam_3 = 3, zbc_bodycam_5 = 4 }
+local HD_COLS = {
+	zbc_bodycam_item = 0,
+	zbc_bodycam_1    = 1,
+	zbc_bodycam_2    = 2,
+	zbc_bodycam_3    = 3,
+	zbc_bodycam_5    = 4,
+	zbc_flex_pov     = 0,
+}
 
 -- an item key, from the section or the parent [zbc_bodycam_item]
 local items = parse_ltx(read(ITEMS))
+local flex_items = parse_ltx(read(FLEX_LTX))
 local function item_key(name, key)
-	local s = items[name]
+	local s = items[name] or flex_items[name]
 	if s and s[key] ~= nil then return s[key] end
 	return items.zbc_bodycam_item and items.zbc_bodycam_item[key]
 end
@@ -63,9 +73,9 @@ for name in pairs(items) do
 	end
 end
 
--- default: 1x1, own cell
-for name, col in pairs(COLS) do
-	check(items[name] ~= nil, name .. " exists in the item config")
+-- default: 1x1, own cell (plus zbc_flex_pov on col 0)
+for name, col in pairs(HD_COLS) do
+	check((items[name] or flex_items[name]) ~= nil, name .. " exists in the item config")
 	check(item_key(name, "icons_texture") == "ui\\ui_icon_zbc_bodycam", name .. " icons_texture")
 	check(item_key(name, "inv_grid_width") == "1" and item_key(name, "inv_grid_height") == "1", name .. " is 1x1 by default")
 	check(tonumber(item_key(name, "inv_grid_x")) == col, name .. " inv_grid_x = " .. col .. ", got " .. tostring(item_key(name, "inv_grid_x")))
@@ -73,11 +83,11 @@ for name, col in pairs(COLS) do
 	check(item_key(name, "inv_grid_scale") == nil, name .. " has no inv_grid_scale by default")
 end
 
--- HD option: patch covers exactly the camera sections, every key on every section
+-- HD option: patch covers all five camera sections + zbc_flex_pov, every key on every section
 local hd_text = read(HD_PATCH)
 local hd, hd_order = parse_ltx(hd_text)
-check(#hd_order == 5, "HD patch has 5 sections, got " .. #hd_order)
-for name, col in pairs(COLS) do
+check(#hd_order == 6, "HD patch has 6 sections (5 cameras + zbc_flex_pov), got " .. #hd_order)
+for name, col in pairs(HD_COLS) do
 	check(hd_text:find("![" .. name .. "]", 1, true) ~= nil, "HD patch overrides [" .. name .. "] with DLTX ![...]")
 	local p = hd[name]
 	if p then
@@ -89,7 +99,7 @@ for name, col in pairs(COLS) do
 	end
 end
 for name in pairs(hd) do
-	check(COLS[name] ~= nil, "HD patch only touches camera sections, found " .. name)
+	check(HD_COLS[name] ~= nil, "HD patch only touches camera/flex_pov sections, found " .. name)
 end
 
 -- atlases: uncompressed 32-bit BGRA DDS, a camera in every cell, nothing outside the cells

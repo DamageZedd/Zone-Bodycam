@@ -44,6 +44,7 @@ local flash_sec    = DEFAULT_SIGNAL_FLASH_SEC
 local signal_opt   = true
 local callbacks    = {}
 local pending_reset = true
+local suppress_next_sync_fire = false
 
 local function fire(name, ...)
 	local fn = callbacks[name]
@@ -72,8 +73,11 @@ end
 
 -- Syncs MCM config values (standby_mode, signal_hold_sec, signal_flash_sec, axon_signal).
 -- Transitions cleanly when standby_mode is initialized or toggled at runtime.
-local function sync_cfg(cfg)
+local function sync_cfg(cfg, silent)
 	if type(cfg) ~= "table" then return end
+
+	local quiet = (silent == true) or suppress_next_sync_fire
+	suppress_next_sync_fire = false
 
 	hold_sec   = parse_nonneg(cfg.signal_hold_sec, DEFAULT_SIGNAL_HOLD_SEC)
 	flash_sec  = parse_nonneg(cfg.signal_flash_sec ~= nil and cfg.signal_flash_sec or cfg.signal_flash, DEFAULT_SIGNAL_FLASH_SEC)
@@ -101,18 +105,24 @@ local function sync_cfg(cfg)
 				manual_rec = false
 				hold_timer = 0
 				signal_flash = 0
-				fire("on_rec_stop", "standby_enabled")
+				if not quiet then
+					fire("on_rec_stop", "standby_enabled")
+				end
 			end
 		else
 			local was_buf = (mode == MODE_BUFFER)
 			mode = MODE_REC
 			manual_rec = false
 			hold_timer = 0
-			if was_buf then
+			if was_buf and not quiet then
 				fire("on_rec_start", "standby_disabled")
 			end
 		end
 	end
+end
+
+function sync_silent(cfg)
+	sync_cfg(cfg, true)
 end
 
 function reset(cfg)
@@ -125,8 +135,9 @@ function reset(cfg)
 	hold_sec     = DEFAULT_SIGNAL_HOLD_SEC
 	flash_sec    = DEFAULT_SIGNAL_FLASH_SEC
 	signal_opt   = true
+	suppress_next_sync_fire = false
 	if type(cfg) == "table" then
-		sync_cfg(cfg)
+		sync_cfg(cfg, true)
 	end
 end
 
@@ -294,6 +305,7 @@ function load_state(m_data)
 	else
 		last_standby = nil
 	end
+	suppress_next_sync_fire = true
 end
 
 local function on_first_update()

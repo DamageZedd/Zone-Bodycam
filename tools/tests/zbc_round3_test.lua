@@ -158,6 +158,14 @@ do
 	now_ms = 1200
 	env.toggle()
 	check(not env.is_open() and unreg_n == 1, "toggle() after debounce closes review dialog and calls Unregister_UI")
+
+	-- Regression (#265 #9): close-then-reopen race within CLOSE_DEBOUNCE_MS must NOT immediately re-open
+	now_ms = 1210
+	env.toggle()
+	check(not env.is_open() and reg_n == 1, "toggle() within 150ms of close() does not re-open review dialog")
+	now_ms = 1400
+	env.toggle()
+	check(env.is_open() and reg_n == 2, "toggle() after 150ms close debounce opens cleanly again")
 end
 
 if failures > 0 then

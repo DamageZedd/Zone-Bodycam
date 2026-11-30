@@ -5,7 +5,7 @@
 	- Recording start / stop double-beeps
 	- Optional 2-minute interval reminder beep
 	- EVENT / Signal trigger chime
-	- Low-battery warning chirps (10% and 5% thresholds, hysteresis reset > 15%)
+	- Low-battery warning chirps (10% and 6% thresholds, hysteresis reset > 15%)
 	- Mute toggle tactile click/tone (suppresses all camera cues while muted)
 	- Chest-mic gunshot limiter clip scaled by camera tier with 150ms cooldown
 
@@ -16,8 +16,9 @@ local min, max, floor = math.min, math.max, math.floor
 
 local INTERVAL_SEC = 120.0
 local MIC_CLIP_COOLDOWN = 0.15
+local EVENT_COOLDOWN = 0.35
 local LOW_BATT_HIGH = 10
-local LOW_BATT_CRIT = 5
+local LOW_BATT_CRIT = 6
 local LOW_BATT_RESET = 15
 
 local SOUND_PATHS = {
@@ -46,6 +47,7 @@ local is_muted_state = false
 local interval_timer = 0.0
 local sim_time = 0.0
 local last_clip_time = -1.0
+local last_event_time = -1.0
 local warned_10 = false
 local warned_5 = false
 
@@ -113,6 +115,7 @@ function reset()
 	interval_timer = 0.0
 	sim_time = 0.0
 	last_clip_time = -1.0
+	last_event_time = -1.0
 	warned_10 = false
 	warned_5 = false
 end
@@ -137,7 +140,14 @@ function on_event(cfg)
 	if is_muted_state or not opt_bool(cfg, "audio_beeps", true) then
 		return false
 	end
-	return play_sound("event", opt_vol(cfg))
+	if (sim_time - last_event_time) < EVENT_COOLDOWN then
+		return false
+	end
+	if play_sound("event", opt_vol(cfg)) then
+		last_event_time = sim_time
+		return true
+	end
+	return false
 end
 
 function on_signal(cfg)

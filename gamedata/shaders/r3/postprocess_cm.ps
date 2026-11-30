@@ -36,16 +36,16 @@ float4 main( p_postpr I ) : SV_Target
 	float	fx_rim = 0.0;
 	float2	uv_0 = I.Tex0;
 	float2	uv_1 = I.Tex1;
-	[branch] if (ZBC_FX || ZBC_OPTICS_UV || ZBC_EXT_UV)
+	[branch] if (ZBC_FX || (ZBC_ACTIVE && (ZBC_OPTICS_UV || ZBC_EXT_UV)))
 	{
 		if (ZBC_FX)
 		{
 			fx_g = zbc_glitch_amount();
 			uv_0 = zbc_fx_uv(I.Tex0, fx_g, fx_rim);
 		}
-		[branch] if (ZBC_OPTICS_UV)
+		[branch] if (ZBC_ACTIVE && ZBC_OPTICS_UV)
 			uv_0 += zbc_optics_uv(I.Tex0);
-		[branch] if (ZBC_EXT_UV)
+		[branch] if (ZBC_ACTIVE && ZBC_EXT_UV)
 			uv_0 += zbc_ext_uv(I.Tex0);
 		uv_1 = I.Tex1 + (uv_0 - I.Tex0);
 	}
@@ -58,7 +58,7 @@ float4 main( p_postpr I ) : SV_Target
 		else
 			t_1 = zbc_lens_sample(s_base1, uv_1);
 	}
-	else [branch] if (ZBC_FACES || ZBC_FX || ZBC_OPTICS_UV || ZBC_EXT_UV)
+	else [branch] if (ZBC_FACES || ZBC_FX)
 	{
 		t_0 = zbc_plain_sample(s_base0, uv_0);
 		[branch] if (same_tc)
@@ -76,7 +76,7 @@ float4 main( p_postpr I ) : SV_Target
 	float	scene_vis = 1.0;
 	[branch] if (ZBC_ACTIVE)
 	{
-		scene_vis = zbc_valid_src(src_0);
+		scene_vis = (ZBC_FX || ZBC_OPTICS_UV || ZBC_EXT_UV) ? zbc_valid(I.Tex0) : zbc_valid_src(src_0);
 		float3 vis3 = scene_vis.xxx;
 		if (bus_zbc_extra.w >= 0.5)
 			vis3 *= lerp(1.0, zbc_render3(I.Tex0), saturate(bus_zbc_motion.x * 4.0));   // per channel: colour fringe at the rim
@@ -85,9 +85,9 @@ float4 main( p_postpr I ) : SV_Target
 	}
 	[branch] if (ZBC_FX || bus_zbc_ir.x > 0.001 || abs(bus_zbc_ir.y - 1.0) > 0.005)
 		image_o = zbc_fx_color(image_o, I.Tex0, fx_g, fx_rim, scene_vis);
-	[branch] if (ZBC_OPTICS)
+	[branch] if (ZBC_ACTIVE && ZBC_OPTICS)
 		image_o = zbc_optics_pass(image_o, I.Tex0, scene_vis);
-	[branch] if (ZBC_EXT_COLOR)
+	[branch] if (ZBC_ACTIVE && ZBC_EXT_COLOR)
 		image_o = zbc_ext_pass(image_o, I.Tex0, scene_vis);
 	float	osd_mask = 0.0;
 	[branch] if (ZBC_ACTIVE)
@@ -95,7 +95,7 @@ float4 main( p_postpr I ) : SV_Target
 	float3	ddx_img	= ddx(image_o);
 	float3	ddy_img	= ddy(image_o);
 	[branch] if (ZBC_ACTIVE)
-		image_o = zbc_sensor_pass(image_o, I.Tex0, ddx_img, ddy_img, scene_vis * ((bus_zbc_ir.y > 0.01) ? bus_zbc_ir.y : 1.0));
+		image_o = zbc_sensor_pass(image_o, I.Tex0, ddx_img, ddy_img, scene_vis * (1.0 - osd_mask) * ((bus_zbc_ir.y > 0.01) ? bus_zbc_ir.y : 1.0), osd_mask);
 
 	float	grad_i 	= dot		(image_o,(0.3333h).xxx);
 

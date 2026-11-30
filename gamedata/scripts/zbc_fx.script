@@ -599,14 +599,44 @@ local function play_wipe_anim()
 	return wiping(ae)
 end
 
-function wipe_drops()
-	if not want_drops() then return false end
-	if zbc_optics and type(rawget(zbc_optics, "on_lens_wipe")) == "function" then
-		zbc_optics.on_lens_wipe()
+local function lens_active()
+	return (enabled() and zbc_bodycam and zbc_bodycam.fx_option and zbc_bodycam.fx_option("lens_enabled")) and true or false
+end
+
+local function wipe_optics()
+	if not lens_active() then return false end
+	if not (zbc_optics and type(rawget(zbc_optics, "on_lens_wipe")) == "function") then return false end
+	local had_cond = false
+	local gs = rawget(zbc_optics, "get_state")
+	if type(gs) == "function" then
+		local ok_s, st = pcall(gs)
+		if ok_s and type(st) == "table" then
+			if (tonumber(st.condensation) or 0) > 0.002 or (tonumber(st.thermal_timer) or 0) > 0 then
+				had_cond = true
+			end
+		end
 	end
+	local ok_w, ret = pcall(zbc_optics.on_lens_wipe)
+	if ok_w and (tonumber(ret) or 0) > 0.002 then
+		had_cond = true
+	end
+	return had_cond
+end
+
+local function ui_blocking()
+	if type(Check_UI) == "function" and Check_UI() then return true end
+	if type(actor_menu) == "table" and actor_menu.last_mode ~= nil and actor_menu.last_mode ~= 0 then return true end
+	return false
+end
+
+function wipe_drops()
+	local drops = want_drops()
+	local had_cond = wipe_optics()
+	if not (drops or had_cond) then return false end
 	local ok, mask = pcall(read_mask_on)
 	if ok and mask then return false end
 	if play_wipe_anim() then return true end
+	if not drops then return false end
 	local le = level_environment   -- no animation possible right now: just wipe the drops
 	if not (le and type(le.droplets_reset) == "function") then return false end
 	pcall(le.droplets_reset)
@@ -614,12 +644,8 @@ function wipe_drops()
 end
 
 local function on_key_release(key)
+	if ui_blocking() then return end
 	if key_bindings and dik_to_bind and dik_to_bind(key) == key_bindings.kCAM_ZOOM_IN then
-		if enabled() and zbc_bodycam and zbc_bodycam.fx_option and zbc_bodycam.fx_option("lens_enabled") then
-			if zbc_optics and type(rawget(zbc_optics, "on_lens_wipe")) == "function" then
-				zbc_optics.on_lens_wipe()
-			end
-		end
 		wipe_drops()
 	end
 end

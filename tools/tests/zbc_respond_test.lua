@@ -177,6 +177,83 @@ do
 	check(R_poll.get_active_alert() == "ALERT: SQUAD DOWN", "poll_squad detects alive()==false even if health>0")
 end
 
+-- Regression (#265 #1): npc_on_death_callback fires ALERT: SQUAD DOWN even when companion_squads is empty
+do
+	local alerts = {}
+	local R_death = load_script("gamedata/scripts/zbc_respond.script", {
+		IsStalker = function(o) return o and o.is_stalker == true end,
+	})
+	R_death.reset()
+	R_death.set_callbacks({
+		on_alert = function(text, kind) alerts[#alerts + 1] = { text = text, kind = kind } end,
+	})
+	local non_comp = { id = function() return 10 end, is_stalker = true, has_info = function() return false end, character_name = function() return "Bandit" end }
+	local comp = { id = function() return 11 end, is_stalker = true, has_info = function(_, info) return info == "npcx_is_companion" end, character_name = function() return "Hip" end }
+	check(R_death.on_npc_death(non_comp, nil, 4, {}) == false, "on_npc_death ignores non-companion stalkers")
+	check(R_death.on_npc_death(comp, nil, 4, {}) == true, "on_npc_death fires ALERT: SQUAD DOWN for companion death")
+	check(R_death.get_active_alert() == "ALERT: SQUAD DOWN" and #alerts == 1 and alerts[1].kind == "companion_down",
+		"on_npc_death triggers companion_down callback")
+end
+
+-- Regression (#265 #2): zbc_allies.notify_respond_mutant wires high-tier mutant detection to zbc_respond
+do
+	local R_mut = load_script("gamedata/scripts/zbc_respond.script", {})
+	R_mut.reset()
+	local A_mut = load_script("gamedata/scripts/zbc_allies.script", {
+		zbc_respond = R_mut,
+		zbc_bodycam = { active_tier = function() return 4 end },
+	})
+	check(A_mut.notify_respond_mutant("boar", 20, {}) == false, "allies notify ignores non-high-tier mutant")
+	check(A_mut.notify_respond_mutant("chimera", 200, {}) == false, "allies notify respects MAX_CONTACT_DIST")
+	check(A_mut.notify_respond_mutant("chimera", 40, {}) == true, "allies notify triggers zbc_respond for chimera within range")
+	check(R_mut.get_active_alert() == "CONTACT: CHIMERA", "zbc_respond active alert set to CONTACT: CHIMERA")
+end
+
+-- Regression (#265 #3): get_psy_intensity reads arszi_psy.get_psy_health() in GAMMA (min of vanilla and arszi_psy)
+do
+	local R_gamma = load_script("gamedata/scripts/zbc_respond.script", {
+		arszi_psy = { get_psy_health = function() return 0.35 end },
+	})
+	check(near(R_gamma.get_psy_intensity({ psy_health = 1.0 }), 0.65),
+		"get_psy_intensity uses arszi_psy when vanilla psy_health stays 1.0")
+	check(near(R_gamma.get_psy_intensity({ psy_health = 0.20 }), 0.80),
+		"get_psy_intensity takes min(vanilla_psy, arszi_psy)")
+end
+
+-- Regression (#265 #16): CP1251 Cyrillic uppercasing + poll_squad 0.25s throttling
+do
+	local A_cp = load_script("gamedata/scripts/zbc_allies.script", {})
+	local scan_calls = 0
+	local R_cp = load_script("gamedata/scripts/zbc_respond.script", {
+		zbc_allies = A_cp,
+		axr_companions = {
+			companion_squads = {
+				[1] = {
+					squad_members = function()
+						scan_calls = scan_calls + 1
+						return function() return nil end
+					end,
+				},
+			},
+		},
+		level = { object_by_id = function() return nil end },
+	})
+	R_cp.reset()
+	-- CP1251 lowercase Russian "волк" (226 238 235 234) -> uppercase "ВОЛК" (194 206 203 202)
+	local ru_lower = string.char(226, 238, 235, 234)
+	local ru_upper = string.char(194, 206, 203, 202)
+	check(R_cp.on_companion_hit(ru_lower, 0.5, 4, {}) == true, "Cyrillic companion hit fires")
+	check(R_cp.get_active_alert() == ("ALERT: " .. ru_upper .. " HIT"), "CP1251 Russian companion name uppercased properly")
+
+	R_cp.update(0.05, 4, {})
+	check(scan_calls == 1, "first poll_squad scans immediately")
+	R_cp.update(0.05, 4, {})
+	R_cp.update(0.05, 4, {})
+	check(scan_calls == 1, "poll_squad throttled within 0.25s window")
+	R_cp.update(0.20, 4, {})
+	check(scan_calls == 2, "poll_squad resumes scanning after 0.25s")
+end
+
 -- Psy OSD corruption threshold (<= 0.15 unchanged) & determinism
 local sample_osd = "2026-11-26 19:00:42 AXON-B4-8821"
 check(R.corrupt_osd_text(sample_osd, 0.0, 1) == sample_osd, "psy 0.0 leaves OSD unchanged")

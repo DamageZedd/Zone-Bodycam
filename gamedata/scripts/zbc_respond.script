@@ -24,10 +24,11 @@ DEFAULTS = {
 	psy_osd_corrupt = true,
 }
 
-local ALERT_DURATION  = 5.0
-local ALERT_COOLDOWN  = 15.0
+local ALERT_DURATION   = 5.0
+local ALERT_COOLDOWN   = 15.0
 local MAX_CONTACT_DIST = 150.0
-local PSY_THRESHOLD   = 0.15
+local PSY_THRESHOLD    = 0.15
+local POLL_INTERVAL    = 0.25
 
 local HIGH_TIER_MUTANTS = {
 	{ pattern = "chimera",     label = "CHIMERA" },
@@ -45,11 +46,22 @@ local GLITCH_DIGITS  = { "X", "8", "9", "?", "#", "*", "0", "3" }
 local GLITCH_LETTERS = { "X", "#", "?", "3", "7", "_", "/", "!" }
 
 local sim_time           = 0.0
+local next_poll_time     = 0.0
 local alert_text         = nil
 local alert_timer        = 0.0
 local last_alert_time    = {}
 local companion_hp_cache = {}
 local callbacks          = {}
+local last_tier          = nil
+local last_cfg           = nil
+
+local function upper_text(s)
+	if type(s) ~= "string" then return "" end
+	if zbc_allies and type(zbc_allies.upper_cp1251) == "function" then
+		return zbc_allies.upper_cp1251(s)
+	end
+	return upper(s)
+end
 
 local function opt_bool(cfg, key, default_val)
 	if type(cfg) == "table" and cfg[key] ~= nil then
@@ -116,12 +128,19 @@ function set_callbacks(tbl)
 	end
 end
 
-function reset()
+local function reset_runtime()
 	sim_time = 0.0
+	next_poll_time = 0.0
 	alert_text = nil
 	alert_timer = 0.0
 	last_alert_time = {}
 	companion_hp_cache = {}
+	last_tier = nil
+	last_cfg = nil
+end
+
+function reset()
+	reset_runtime()
 	callbacks = {}
 end
 
@@ -144,7 +163,7 @@ function on_companion_hit(name, hp_ratio, tier, cfg)
 		return false
 	end
 	local label = (type(name) == "string" and name ~= "")
-		and ("ALERT: " .. upper(name) .. " HIT")
+		and ("ALERT: " .. upper_text(name) .. " HIT")
 		or "ALERT: SQUAD WOUNDED"
 	return trigger_alert("companion_hit", label, tier, cfg)
 end
@@ -164,7 +183,90 @@ function on_high_tier_mutant(species, dist, tier, cfg)
 	return trigger_alert("high_tier_mutant", "CONTACT: " .. label, tier, cfg)
 end
 
+local function resolve_runtime_tier_cfg(tier, cfg)
+	local t = tier
+	if t == nil then
+		if last_tier ~= nil then
+			t = last_tier
+		elseif zbc_bodycam and type(zbc_bodycam.active_tier) == "function" then
+			local ok_t, tv = pcall(zbc_bodycam.active_tier)
+			if ok_t then t = tv end
+		end
+	end
+	local c = cfg
+	if c == nil then
+		if type(last_cfg) == "table" then
+			c = last_cfg
+		elseif zbc_bodycam and type(zbc_bodycam.fx_option) == "function" then
+			local ok_o, opt = pcall(zbc_bodycam.fx_option, "respond_alerts")
+			if ok_o and opt ~= nil then
+				c = { respond_alerts = (opt == true) }
+			end
+		end
+	end
+	return t, c
+end
+
+function on_npc_death(victim, who, tier, cfg)
+	if not victim then return false end
+	if cfg == nil and zbc_bodycam and type(zbc_bodycam.fx_enabled) == "function" then
+		local ok_en, en = pcall(zbc_bodycam.fx_enabled)
+		if ok_en and not en then return false end
+	end
+	local is_stk = IsStalker and IsStalker(victim)
+	if not is_stk then return false end
+	if not (victim.has_info and victim:has_info("npcx_is_companion")) then
+		return false
+	end
+	local id = (type(victim.id) == "function") and victim:id() or victim.id
+	if id ~= nil then
+		companion_hp_cache[id] = nil
+	end
+	local name = (type(victim.character_name) == "function") and victim:character_name() or nil
+	local t, c = resolve_runtime_tier_cfg(tier, cfg)
+	return on_companion_down(name, t, c)
+end
+
+local function poll_squad_inner(tier, cfg)
+	for _, squad in pairs(axr_companions.companion_squads) do
+		if squad and type(squad.squad_members) == "function" then
+			for member in squad:squad_members() do
+				local id = member and member.id
+				if id then
+					local npc = level.object_by_id(id)
+					if npc then
+						local alive = true
+						if type(npc.alive) == "function" then
+							alive = (npc:alive() == true)
+						end
+						local hp = (type(npc.health) == "number") and npc.health
+							or (type(npc.health) == "function" and npc:health())
+							or 1.0
+						local name = (type(npc.character_name) == "function") and npc:character_name() or nil
+						local prev_hp = companion_hp_cache[id]
+
+						if not alive or hp <= 0.0 then
+							if prev_hp == nil or prev_hp > 0.0 then
+								on_companion_down(name, tier, cfg)
+							end
+							companion_hp_cache[id] = 0.0
+						else
+							if prev_hp ~= nil and hp < (prev_hp - 0.05) then
+								on_companion_hit(name, hp, tier, cfg)
+							end
+							companion_hp_cache[id] = hp
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
 function poll_squad(dt, tier, cfg)
+	last_tier = tier
+	if type(cfg) == "table" then last_cfg = cfg end
+
 	if not axr_companions or type(axr_companions.companion_squads) ~= "table" then
 		return
 	end
@@ -174,46 +276,19 @@ function poll_squad(dt, tier, cfg)
 	if not supports_respond(tier) or not opt_bool(cfg, "respond_alerts", DEFAULTS.respond_alerts) then
 		return
 	end
+	if sim_time < next_poll_time then
+		return true
+	end
+	next_poll_time = sim_time + POLL_INTERVAL
 
-	local ok = pcall(function()
-		for _, squad in pairs(axr_companions.companion_squads) do
-			if squad and type(squad.squad_members) == "function" then
-				for member in squad:squad_members() do
-					local id = member and member.id
-					if id then
-						local npc = level.object_by_id(id)
-						if npc then
-							local alive = true
-							if type(npc.alive) == "function" then
-								alive = (npc:alive() == true)
-							end
-							local hp = (type(npc.health) == "number") and npc.health
-								or (type(npc.health) == "function" and npc:health())
-								or 1.0
-							local name = (type(npc.character_name) == "function") and npc:character_name() or nil
-							local prev_hp = companion_hp_cache[id]
-
-							if not alive or hp <= 0.0 then
-								if prev_hp == nil or prev_hp > 0.0 then
-									on_companion_down(name, tier, cfg)
-								end
-								companion_hp_cache[id] = 0.0
-							else
-								if prev_hp ~= nil and hp < (prev_hp - 0.05) then
-									on_companion_hit(name, hp, tier, cfg)
-								end
-								companion_hp_cache[id] = hp
-							end
-						end
-					end
-				end
-			end
-		end
-	end)
+	local ok = pcall(poll_squad_inner, tier, cfg)
 	return ok
 end
 
 function update(dt, tier, cfg)
+	last_tier = tier
+	if type(cfg) == "table" then last_cfg = cfg end
+
 	if type(dt) == "number" and dt > 0.0 then
 		sim_time = sim_time + dt
 		if alert_timer > 0.0 then
@@ -268,6 +343,15 @@ function corrupt_osd_text(str, psy_intensity, step_seed)
 	return table.concat(out)
 end
 
+local function read_actor_psy_health(act)
+	if type(act.psy_health) == "number" then
+		return act.psy_health
+	elseif type(act.psy_health) == "function" then
+		return act:psy_health()
+	end
+	return 1.0
+end
+
 function get_psy_intensity(actor)
 	local act = actor
 	if act == nil and db and db.actor then
@@ -278,17 +362,26 @@ function get_psy_intensity(actor)
 	end
 
 	local psy_health = 1.0
-	local ok, val = pcall(function()
-		if type(act.psy_health) == "number" then
-			return act.psy_health
-		elseif type(act.psy_health) == "function" then
-			return act:psy_health()
-		end
-		return 1.0
-	end)
+	local ok, val = pcall(read_actor_psy_health, act)
 	if ok and type(val) == "number" then
 		psy_health = clamp(val, 0.0, 1.0)
 	end
 
+	-- GAMMA (Arszi's Psy Health Overhaul) intercepts telepathic hits and keeps vanilla
+	-- db.actor.psy_health at 1.0; take the lower of vanilla and arszi_psy when both exist.
+	if arszi_psy and type(arszi_psy.get_psy_health) == "function" then
+		local ok_a, aval = pcall(arszi_psy.get_psy_health)
+		if ok_a and type(aval) == "number" then
+			psy_health = min(psy_health, clamp(aval, 0.0, 1.0))
+		end
+	end
+
 	return clamp(1.0 - psy_health, 0.0, 1.0)
+end
+
+function on_game_start()
+	if RegisterScriptCallback then
+		RegisterScriptCallback("npc_on_death_callback", on_npc_death)
+		RegisterScriptCallback("actor_on_first_update", reset_runtime)
+	end
 end

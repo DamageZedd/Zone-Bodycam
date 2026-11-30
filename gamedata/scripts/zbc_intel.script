@@ -16,10 +16,11 @@
 
 local floor, min, max, sqrt = math.floor, math.min, math.max, math.sqrt
 
-SYNC_DURATION     = 4.0
-SYNC_COOLDOWN     = 120.0
-SYNC_MIN_TIER     = 3
-HUB_TRADER_RADIUS = 35.0
+SYNC_DURATION      = 4.0
+SYNC_COOLDOWN      = 120.0
+SYNC_MIN_TIER      = 3
+HUB_TRADER_RADIUS  = 35.0
+HUB_CHECK_INTERVAL = 0.75
 
 DEFAULTS = {
 	hub_sync            = true,
@@ -85,6 +86,7 @@ HUB_TRADERS = {
 	jup_a6_stalker_barmen                   = true, -- Hawaiian
 	jup_b220_trapper                        = true,
 	pri_monolith_monolith_trader_stalker    = true,
+	red_forester_tech                       = true, -- Forester
 	red_greh_trader                         = true,
 	ds_domik_isg_trader                     = true,
 }
@@ -98,6 +100,8 @@ local total_ru_earned       = 0
 local total_goodwill_earned = 0
 local callbacks             = {}
 local pending_reset         = true
+local hub_cache_val         = nil
+local hub_cache_t           = -1.0
 
 ---------------------------------------------------------------------------------------------------
 -- Helpers
@@ -134,24 +138,34 @@ local function fire(name, ...)
 	end
 end
 
-local function read_cfg(override)
-	local c = {}
-	for k, v in pairs(DEFAULTS) do c[k] = v end
-	if ui_mcm and ui_mcm.get then
-		local function opt(key)
-			local ok, v = pcall(ui_mcm.get, "zone_bodycam/" .. key)
-			if ok and v ~= nil then return v end
-			return nil
-		end
-		local hs = opt("hub_sync")
-		if hs ~= nil then c.hub_sync = (hs == true) end
-		local ise = opt("intel_sell_enabled")
-		if ise ~= nil then c.intel_sell_enabled = (ise == true) end
-		local isa = opt("intel_sell_anywhere")
-		if isa ~= nil then c.intel_sell_anywhere = (isa == true) end
+local function upper_text(s)
+	s = tostring(s or "")
+	if zbc_allies and type(zbc_allies.upper_cp1251) == "function" then
+		return zbc_allies.upper_cp1251(s)
 	end
-	if type(override) == "table" then
-		for k, v in pairs(override) do c[k] = v end
+	return string.upper(s)
+end
+
+local function read_cfg(override)
+	local ov = (type(override) == "table") and override or nil
+	local c = {}
+	for k, v in pairs(DEFAULTS) do
+		if ov and ov[k] ~= nil then
+			c[k] = (ov[k] == true)
+		else
+			c[k] = v
+			if ui_mcm and ui_mcm.get then
+				local ok, mv = pcall(ui_mcm.get, "zone_bodycam/" .. k)
+				if ok and mv ~= nil then
+					c[k] = (mv == true)
+				end
+			end
+		end
+	end
+	if ov then
+		for k, v in pairs(ov) do
+			if c[k] == nil then c[k] = v end
+		end
 	end
 	return c
 end
@@ -166,16 +180,31 @@ function tier_allows_sync(tier)
 end
 
 ---------------------------------------------------------------------------------------------------
--- Safe hub detection
+-- Safe hub detection (zero per-frame closures, throttled for live actor_on_update calls)
 ---------------------------------------------------------------------------------------------------
+
+local function call_position(obj)          return obj:position() end
+local function call_distance_to(a, b)      return a:distance_to(b) end
+local function call_alive(obj)             return obj:alive() end
+local function call_relation(npc, actor)   return npc:relation(actor) end
+local function call_is_trader(npc)         return npc:is_trader() end
+local function call_section(npc)           return npc:section() end
+local function call_name(npc)              return npc:name() end
+local function call_clsid(npc)             return npc:clsid() end
+local function call_is_talking(act)        return act:is_talking() end
+local function call_is_in_safe_zone(act)   return act:is_in_safe_zone() end
+local function call_give_money(act, ru)    return act:give_money(ru) end
+local function call_community(act)         return act:character_community() end
+local function call_id(obj)                return obj:id() end
 
 local function read_pos(obj)
 	if not obj then return nil end
-	if type(obj.position) == "function" then
-		local ok, p = pcall(function() return obj:position() end)
+	local pt = obj.position
+	if type(pt) == "function" then
+		local ok, p = pcall(call_position, obj)
 		if ok and p then return p end
-	elseif type(obj.position) == "table" then
-		return obj.position
+	elseif type(pt) == "table" then
+		return pt
 	elseif type(obj.pos) == "table" then
 		return obj.pos
 	end
@@ -185,7 +214,7 @@ end
 local function dist_between(a, b)
 	if not a or not b then return math.huge end
 	if type(a.distance_to) == "function" then
-		local ok, d = pcall(function() return a:distance_to(b) end)
+		local ok, d = pcall(call_distance_to, a, b)
 		if ok and tonumber(d) then return tonumber(d) end
 	end
 	local ax, ay, az = tonumber(a.x), tonumber(a.y) or 0, tonumber(a.z)
@@ -195,37 +224,88 @@ local function dist_between(a, b)
 	return sqrt(dx * dx + dy * dy + dz * dz)
 end
 
-local function is_friendly_hub_trader(npc, actor)
+local function is_npc_alive(npc)
 	if not npc then return false end
 	if type(npc.alive) == "function" then
-		local ok, alive = pcall(function() return npc:alive() end)
-		if ok and not alive then return false end
+		local ok, alive = pcall(call_alive, npc)
+		if ok then return alive == true end
+		return false
 	elseif npc.alive == false then
 		return false
 	end
+	return true
+end
 
-	if npc.hostile == true then return false end
+local function is_npc_hostile(npc, actor)
+	if not npc then return false end
+	if npc.hostile == true then return true end
 	if actor and type(npc.relation) == "function" and game_object and game_object.enemy ~= nil then
-		local ok, rel = pcall(function() return npc:relation(actor) end)
-		if ok and rel == game_object.enemy then return false end
+		local ok, rel = pcall(call_relation, npc, actor)
+		if ok and rel == game_object.enemy then return true end
+	end
+	return false
+end
+
+local function matches_trader_string(s)
+	if type(s) ~= "string" or s == "" then return false end
+	if HUB_TRADERS[s] then return true end
+	local ls = string.lower(s)
+	return ls:find("trader", 1, true) ~= nil
+		or ls:find("barmen", 1, true) ~= nil
+		or ls:find("barman", 1, true) ~= nil
+		or ls:find("sakharov", 1, true) ~= nil
+		or ls:find("sidorovich", 1, true) ~= nil
+		or ls:find("forester", 1, true) ~= nil
+end
+
+local function is_friendly_hub_trader(npc, actor)
+	if not npc then return false end
+	if not is_npc_alive(npc) then return false end
+	if is_npc_hostile(npc, actor) then return false end
+
+	-- GAMMA / Anomaly trader_autoinject covers mechanics (1), barmen (2), medics (3), suppliers (4)
+	if trader_autoinject and type(trader_autoinject.get_trader_type) == "function" then
+		local ok_t, ttype = pcall(trader_autoinject.get_trader_type, npc)
+		if ok_t and type(ttype) == "number" and ttype >= 1 then
+			return true
+		end
+	end
+
+	-- CAI_Trader entities (Sidorovich esc_m_trader, Forester red_forester_tech)
+	if clsid and type(npc.clsid) == "function" then
+		local ok_c, c = pcall(call_clsid, npc)
+		if ok_c and c ~= nil then
+			if (clsid.script_trader and c == clsid.script_trader)
+				or (clsid.trader and c == clsid.trader) then
+				return true
+			end
+		end
 	end
 
 	if npc.is_trader == true then return true end
 	if type(npc.is_trader) == "function" then
-		local ok, tr = pcall(function() return npc:is_trader() end)
+		local ok, tr = pcall(call_is_trader, npc)
 		if ok and tr then return true end
 	end
 
-	local sec = (type(npc.section) == "function" and npc:section()) or npc.section or ""
-	local name = (type(npc.name) == "function" and npc:name()) or npc.name or ""
-	if HUB_TRADERS[sec] or HUB_TRADERS[name] then return true end
-
-	local lower_id = string.lower(tostring(sec) .. " " .. tostring(name))
-	if lower_id:find("trader", 1, true) or lower_id:find("barmen", 1, true)
-		or lower_id:find("barman", 1, true) or lower_id:find("sakharov", 1, true)
-		or lower_id:find("sidorovich", 1, true) then
-		return true
+	local sec = nil
+	if type(npc.section) == "function" then
+		local ok_s, s = pcall(call_section, npc)
+		if ok_s then sec = s end
+	else
+		sec = npc.section
 	end
+	if matches_trader_string(sec) then return true end
+
+	local name = nil
+	if type(npc.name) == "function" then
+		local ok_n, n = pcall(call_name, npc)
+		if ok_n then name = n end
+	else
+		name = npc.name
+	end
+	if matches_trader_string(name) then return true end
+
 	return false
 end
 
@@ -243,22 +323,73 @@ local function sr_no_weapon_active(actor)
 	return false
 end
 
--- Detects when the actor is inside a safe zone, near a friendly hub trader, or on a safe-hub level.
--- Optional `opts` supports clean unit-test injection: { traders = {...}, safe_levels = {...}, trader_radius = n }.
-function is_at_safe_hub(actor, level_name, opts)
-	if actor == false then return false end
-	if actor == nil and db and db.actor then
-		actor = db.actor
+local function actor_community(actor)
+	if not actor then return nil end
+	if type(character_community) == "function" then
+		local ok, c = pcall(character_community, actor)
+		if ok and type(c) == "string" and c ~= "" then return c:gsub("^actor_", "") end
+	elseif type(actor.character_community) == "function" then
+		local ok, c = pcall(call_community, actor)
+		if ok and type(c) == "string" and c ~= "" then return c:gsub("^actor_", "") end
 	end
+	return nil
+end
 
+local function is_bar_hostile(actor, actor_pos, radius)
+	-- Faction hostility against Duty (Rostok / l05_bar controllers)
+	if actor and game_relations and type(game_relations.is_factions_enemies) == "function" then
+		local comm = actor_community(actor)
+		if comm and comm ~= "" then
+			local ok_e, enemies = pcall(game_relations.is_factions_enemies, comm, "dolg")
+			if ok_e and enemies == true then
+				return true
+			end
+		end
+	end
+	-- Nearby active enemy stalker or monster within hub radius
+	if actor and actor_pos and db and type(db.storage) == "table" then
+		for id, st in pairs(db.storage) do
+			local npc = st and st.object
+			if npc and id ~= 0 and npc ~= actor then
+				local is_stk = IsStalker and IsStalker(npc)
+				local is_mon = IsMonster and IsMonster(npc)
+				if (is_stk or is_mon) and is_npc_alive(npc) then
+					local p = read_pos(npc)
+					if p and dist_between(actor_pos, p) <= radius then
+						if is_mon or is_npc_hostile(npc, actor) then
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function eval_at_safe_hub(actor, level_name, opts)
 	if type(actor) == "table" or type(actor) == "userdata" then
 		if actor.in_safe_zone == true or actor.safe_hub == true then
 			return true
 		end
 		if type(actor.is_in_safe_zone) == "function" then
-			local ok, v = pcall(function() return actor:is_in_safe_zone() end)
+			local ok, v = pcall(call_is_in_safe_zone, actor)
 			if ok and v then return true end
 		end
+		if type(actor.is_talking) == "function" then
+			local ok_t, talking = pcall(call_is_talking, actor)
+			if ok_t and talking == true then
+				local tnpc = mob_trade and type(mob_trade.GetTalkingNpc) == "function" and mob_trade.GetTalkingNpc()
+				if tnpc and is_friendly_hub_trader(tnpc, actor) then
+					return true
+				end
+			end
+		end
+	end
+
+	if xr_zones and type(xr_zones.is_in_safe_zone) == "function" then
+		local ok_z, in_z = pcall(xr_zones.is_in_safe_zone, actor)
+		if ok_z and in_z == true then return true end
 	end
 
 	if type(GetEvent) == "function" then
@@ -278,16 +409,37 @@ function is_at_safe_hub(actor, level_name, opts)
 	if actor_pos then
 		local candidates = o and o.traders
 		if type(candidates) == "table" then
-			for _, npc in ipairs(candidates) do
-				if is_friendly_hub_trader(npc, actor) and dist_between(actor_pos, read_pos(npc)) <= radius then
+			for i = 1, #candidates do
+				local npc = candidates[i]
+				if npc and dist_between(actor_pos, read_pos(npc)) <= radius and is_friendly_hub_trader(npc, actor) then
 					return true
 				end
 			end
+		elseif db and type(db.storage) == "table" then
+			-- Scan db.storage so CAI_Trader entities (Sidorovich, Forester) are included alongside stalkers.
+			for id, st in pairs(db.storage) do
+				local npc = st and st.object
+				if npc and id ~= 0 and npc ~= actor then
+					local is_cand = true
+					if IsMonster and IsMonster(npc) then
+						is_cand = false
+					end
+					if is_cand then
+						local p = read_pos(npc)
+						if p and dist_between(actor_pos, p) <= radius and is_friendly_hub_trader(npc, actor) then
+							return true
+						end
+					end
+				end
+			end
 		elseif db and type(db.OnlineStalkers) == "table" and level and type(level.object_by_id) == "function" then
-			for _, id in ipairs(db.OnlineStalkers) do
-				local ok, npc = pcall(level.object_by_id, id)
-				if ok and npc and is_friendly_hub_trader(npc, actor) and dist_between(actor_pos, read_pos(npc)) <= radius then
-					return true
+			for i = 1, #db.OnlineStalkers do
+				local ok, npc = pcall(level.object_by_id, db.OnlineStalkers[i])
+				if ok and npc then
+					local p = read_pos(npc)
+					if p and dist_between(actor_pos, p) <= radius and is_friendly_hub_trader(npc, actor) then
+						return true
+					end
 				end
 			end
 		end
@@ -301,11 +453,38 @@ function is_at_safe_hub(actor, level_name, opts)
 	if type(lvl) == "string" and lvl ~= "" then
 		local safe_tbl = (o and type(o.safe_levels) == "table" and o.safe_levels) or SAFE_HUB_LEVELS
 		if safe_tbl[lvl] == true then
+			if lvl == "l05_bar" and is_bar_hostile(actor, actor_pos, radius) then
+				return false
+			end
 			return true
 		end
 	end
 
 	return false
+end
+
+-- Detects when the actor is inside a safe zone, near a friendly hub trader, or on a safe-hub level.
+-- Live calls from actor_on_update (level_name == nil, opts == nil) are throttled to HUB_CHECK_INTERVAL.
+-- Optional `opts` supports unit-test injection & immediate refresh: { traders, safe_levels, trader_radius, force }.
+function is_at_safe_hub(actor, level_name, opts)
+	if actor == false then return false end
+	if actor == nil and db and db.actor then
+		actor = db.actor
+	end
+
+	local use_cache = (level_name == nil and opts == nil and type(time_global) == "function")
+	if use_cache then
+		local now = time_global() / 1000.0
+		if hub_cache_val ~= nil and now >= hub_cache_t and (now - hub_cache_t) < HUB_CHECK_INTERVAL then
+			return hub_cache_val
+		end
+		local res = eval_at_safe_hub(actor, nil, nil)
+		hub_cache_val = res
+		hub_cache_t = now
+		return res
+	end
+
+	return eval_at_safe_hub(actor, level_name, opts)
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -325,14 +504,19 @@ function get_cooldown_remaining()
 end
 
 function update_hub_sync(dt, at_hub, tier, cfg)
-	local c = read_cfg(cfg)
+	local hub_sync_on
+	if type(cfg) == "table" and cfg.hub_sync ~= nil then
+		hub_sync_on = (cfg.hub_sync == true)
+	else
+		hub_sync_on = read_cfg(cfg).hub_sync
+	end
 	local step = parse_nonneg(dt, 0)
 
 	if sync_timer > 0 then
 		sync_timer = max(0, sync_timer - step)
 	end
 
-	if not c.hub_sync then
+	if not hub_sync_on then
 		sync_timer = 0
 		if at_hub ~= nil then
 			was_at_hub = (at_hub == true)
@@ -409,20 +593,13 @@ local function award_payout(ru, goodwill)
 	if not (db and db.actor) then return end
 	local actor = db.actor
 	if ru > 0 and type(actor.give_money) == "function" then
-		pcall(function() actor:give_money(ru) end)
+		pcall(call_give_money, actor, ru)
 	end
 	if goodwill > 0 then
-		local comm = "stalker"
-		if type(character_community) == "function" then
-			local ok, c = pcall(character_community, actor)
-			if ok and type(c) == "string" and c ~= "" then comm = c:gsub("^actor_", "") end
-		elseif type(actor.character_community) == "function" then
-			local ok, c = pcall(function() return actor:character_community() end)
-			if ok and type(c) == "string" and c ~= "" then comm = c:gsub("^actor_", "") end
-		end
+		local comm = actor_community(actor) or "stalker"
 		local actor_id = 0
 		if type(actor.id) == "function" then
-			local ok, id = pcall(function() return actor:id() end)
+			local ok, id = pcall(call_id, actor)
 			if ok and tonumber(id) then actor_id = tonumber(id) end
 		end
 		if relation_registry and type(relation_registry.change_community_goodwill) == "function" then
@@ -432,8 +609,15 @@ local function award_payout(ru, goodwill)
 end
 
 local function log_intel_sale(text, target, location)
-	if zbc_eventlog and type(zbc_eventlog.add) == "function" then
-		pcall(zbc_eventlog.add, "signal", text, true, nil, nil, nil, {
+	if not zbc_eventlog then return end
+	if type(zbc_eventlog.intel_upload) == "function" then
+		pcall(zbc_eventlog.intel_upload, text, target, location)
+	elseif type(zbc_eventlog.add) == "function" then
+		if type(zbc_eventlog.enabled) == "function" then
+			local ok_e, en = pcall(zbc_eventlog.enabled)
+			if ok_e and not en then return end
+		end
+		pcall(zbc_eventlog.add, "intel", text, true, nil, nil, nil, {
 			target   = target,
 			location = location,
 		})
@@ -478,7 +662,7 @@ function sell_record(idx, at_hub, cfg)
 	local msg = string.format("Uploaded %s intel: +%s RU (+%d goodwill)",
 		tostring(rec.stalker_name or "tape"), format_ru(ru), goodwill)
 	log_intel_sale(string.format("INTEL UPLOADED: %s (+%s RU)",
-		string.upper(tostring(rec.stalker_name or "TAPE")), format_ru(ru)),
+		upper_text(rec.stalker_name or "TAPE"), format_ru(ru)),
 		rec.stalker_name, rec.level_name)
 	fire("on_sell", {
 		idx      = idx,
@@ -581,6 +765,8 @@ function reset()
 	total_sold            = 0
 	total_ru_earned       = 0
 	total_goodwill_earned = 0
+	hub_cache_val         = nil
+	hub_cache_t           = -1.0
 end
 
 function save_state(m_data)
@@ -610,10 +796,12 @@ function load_state(m_data)
 	total_sold            = floor(parse_nonneg(d.total_sold, 0))
 	total_ru_earned       = floor(parse_nonneg(d.total_ru_earned, 0))
 	total_goodwill_earned = floor(parse_nonneg(d.total_goodwill_earned, 0))
+	hub_cache_val         = nil
+	hub_cache_t           = -1.0
 end
 
 local function on_first_update()
-	if pending_reset then reset() end
+	if pending_reset then reset() else hub_cache_val, hub_cache_t = nil, -1.0 end
 	pending_reset = true
 end
 

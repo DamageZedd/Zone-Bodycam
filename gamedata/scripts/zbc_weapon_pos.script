@@ -109,13 +109,18 @@ local ZERO = "0,0,0"
 -- Original and aim values for one hud section and aspect. read(sec, key) returns the ltx string
 -- or nil. Originals prefer the zbc_wp_orig_* markers, so a section this script already rewrote
 -- still yields its true original. The engine reads only the _16x9 keys on widescreen; base falls
--- back to zero, aim to the plain key.
-function hud_values(read, hud, wide)
+-- back to zero, aim falls back across aspects, and knives without aim data keep their hip x/rot.
+function hud_values(read, hud, wide, cls)
 	local sfx = wide and "_16x9" or ""
+	local alt_sfx = wide and "" or "_16x9"
 	local op = parse_vec(read(hud, ORIG_POS .. sfx)) or parse_vec(read(hud, "base_hud_offset_pos" .. sfx)) or parse_vec(ZERO)
 	local orr = parse_vec(read(hud, ORIG_ROT .. sfx)) or parse_vec(read(hud, "base_hud_offset_rot" .. sfx)) or parse_vec(ZERO)
-	local ap = parse_vec(read(hud, "aim_hud_offset_pos" .. sfx)) or parse_vec(read(hud, "aim_hud_offset_pos"))
-	local ar = parse_vec(read(hud, "aim_hud_offset_rot" .. sfx)) or parse_vec(read(hud, "aim_hud_offset_rot"))
+	local ap = parse_vec(read(hud, "aim_hud_offset_pos" .. sfx)) or parse_vec(read(hud, "aim_hud_offset_pos" .. alt_sfx))
+	local ar = parse_vec(read(hud, "aim_hud_offset_rot" .. sfx)) or parse_vec(read(hud, "aim_hud_offset_rot" .. alt_sfx))
+	if cls == "WP_KNIFE" then
+		ap = ap or { op[1], op[2], op[3] }
+		ar = ar or { orr[1], orr[2], orr[3] }
+	end
 	if not (ap and ar) then return nil end
 	return op, orr, ap, ar
 end
@@ -126,8 +131,8 @@ function is_weapon_class(cls)
 end
 
 -- The target for one hud section: the chest-cam offset while on, the exact original while off.
-function target(read, hud, wide, s, on)
-	local op, orr, ap, ar = hud_values(read, hud, wide)
+function target(read, hud, wide, s, on, cls)
+	local op, orr, ap, ar = hud_values(read, hud, wide, cls)
 	if not op then return nil end
 	if not (on and s.enabled) then return op, orr end
 	return compute_offset(op, orr, ap, ar, s)
@@ -141,18 +146,18 @@ end
 
 -- The ini lines (key, value) that put a hud section into the wanted pose, both aspects.
 -- Markers for the originals come first and only when missing. nil when the section has no aim data.
-function ini_lines(read, hud, s, on)
+function ini_lines(read, hud, s, on, cls)
 	local out = {}
 	for _, wide in ipairs(ASPECTS) do
 		local sfx = wide and "_16x9" or ""
-		local op, orr = hud_values(read, hud, wide)
+		local op, orr = hud_values(read, hud, wide, cls)
 		if not op then return nil end
 		if read(hud, ORIG_POS .. sfx) == nil then out[#out + 1] = { ORIG_POS .. sfx, fmt_vec(op) } end
 		if read(hud, ORIG_ROT .. sfx) == nil then out[#out + 1] = { ORIG_ROT .. sfx, fmt_vec(orr) } end
 	end
 	for _, wide in ipairs(ASPECTS) do
 		local sfx = wide and "_16x9" or ""
-		local pos, rot = target(read, hud, wide, s, on)
+		local pos, rot = target(read, hud, wide, s, on, cls)
 		out[#out + 1] = { "base_hud_offset_pos" .. sfx, fmt_vec(pos) }
 		out[#out + 1] = { "base_hud_offset_rot" .. sfx, fmt_vec(rot) }
 	end
@@ -225,24 +230,49 @@ end
 local cfg = settings_from(function(id) return defaults[id] end)
 local backend = nil
 local last_key, last_write, poll_t = nil, 0, 0
-local cur_target = nil   -- { hud, pos, rot } for the WCT hook
+local last_vec_key = nil
+local cur_target = nil   -- { hud, base_hud, pos, rot } for the WCT / 3DSS hooks
 local ini_state = {}     -- hud -> state_key the system ini holds (memory backend)
-local obj_state = {}     -- weapon id -> state_key its HUD data was rebuilt with (memory backend)
+local hud_state = {}     -- hud -> state_key g_player_hud's pooled model was rebuilt with (memory backend)
+local hud_class = {}     -- hud -> weapon class seen on active_hud() (for knife restore)
 local ini_writable = false
 
 local function active_hud()
 	local wpn = db.actor and db.actor:active_item()
 	if not wpn then return nil end
 	local sec = wpn:section()
-	if not is_weapon_class(ini_sys:r_string_ex(sec, "class")) then return nil end
+	local cls = ini_sys:r_string_ex(sec, "class")
+	if not is_weapon_class(cls) then return nil end
 	local hud = ini_sys:r_string_ex(sec, "hud")
 	if not (hud and hud ~= "" and ini_sys:section_exist(hud)) then return nil end
-	return hud, wpn, sec
+	hud_class[hud] = cls
+	return hud, wpn, sec, cls
+end
+
+local function effective_hud(wpn, hud, cls)
+	local ms = magnifier_switch
+	if type(ms) == "table" and type(rawget(ms, "get_effective_section")) == "function" then
+		local ok, eff_sec = pcall(ms.get_effective_section, wpn)
+		if ok and type(eff_sec) == "string" and eff_sec ~= "" then
+			local eh = ltx_read(eff_sec, "hud")
+			if eh and eh ~= "" and ini_sys and ini_sys:section_exist(eh) then
+				hud_class[eh] = cls or hud_class[hud]
+				return eh
+			end
+		end
+	end
+	return hud
 end
 
 local function weapon_state(wpn)
 	local ok, st = pcall(wpn.get_state, wpn)
 	return ok and st or nil
+end
+
+local function push_adjust_slot5(pos, rot)
+	if not (pos and rot and hud_adjust and hud_adjust.set_vector) then return end
+	pcall(hud_adjust.set_vector, 0, 5, pos[1], pos[2], pos[3])
+	pcall(hud_adjust.set_vector, 1, 5, rot[1], rot[2], rot[3])
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -252,26 +282,28 @@ end
 local function write_offset(pos, rot)
 	pcall(hud_adjust.set_hud_offset, 0, 5, pos[1], pos[2], pos[3])
 	pcall(hud_adjust.set_hud_offset, 1, 5, rot[1], rot[2], rot[3])
+	push_adjust_slot5(pos, rot)
 end
 
 local function apply_offset(force)
-	local hud, wpn = active_hud()
+	local hud, wpn, _, cls = active_hud()
 	if not hud then
 		last_key, cur_target = nil, nil
 		return
 	end
 	local st = weapon_state(wpn)
 	if st == 2 or st == 3 then return end   -- hiding/hidden: the attached HUD item may be the previous one
+	local eh = effective_hud(wpn, hud, cls)
 	local on = bodycam_on()
 	local wide = widescreen()
-	local key = hud .. "|" .. state_key(cfg, on) .. (wide and "|w" or "|n")
+	local key = eh .. "|" .. state_key(cfg, on) .. (wide and "|w" or "|n")
 	local now = time_global()
 	if not force and key == last_key and now - last_write < REASSERT_SEC * 1000 then return end
-	local pos, rot = target(ltx_read, hud, wide, cfg, on)
+	local pos, rot = target(ltx_read, eh, wide, cfg, on, cls)
 	if not pos then return end
 	write_offset(pos, rot)
 	last_key, last_write = key, now
-	cur_target = { hud = hud, pos = pos, rot = rot }
+	cur_target = { hud = eh, base_hud = hud, pos = pos, rot = rot }
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -300,11 +332,25 @@ local function seal_ini()
 	ini_writable = false
 end
 
+local function invalidate_ini_caches(hud, lines)
+	local ic = INISYS_CACHE
+	if type(ic) ~= "table" and type(_G) == "table" then ic = rawget(_G, "INISYS_CACHE") end
+	if type(ic) == "table" then ic[hud] = nil end
+	local mc = ini_cache
+	if type(mc) ~= "table" and type(_G) == "table" then mc = rawget(_G, "ini_cache") end
+	local mci = type(mc) == "table" and mc[ini_sys]
+	if type(mci) == "table" and lines then
+		for _, l in ipairs(lines) do
+			mci[hud .. "&" .. l[1]] = nil
+		end
+	end
+end
+
 -- Puts a hud section of the system ini into state `key`. True when the ini now holds it.
-local function write_ini(hud, on, key)
+local function write_ini(hud, on, key, cls)
 	if ini_state[hud] == key then return true end
 	if not make_writable() then return false end
-	local lines = ini_lines(ltx_read, hud, cfg, on)
+	local lines = ini_lines(ltx_read, hud, cfg, on, cls or hud_class[hud])
 	if not lines then
 		seal_ini()
 		return false
@@ -312,53 +358,99 @@ local function write_ini(hud, on, key)
 	for _, l in ipairs(lines) do
 		local ok = pcall(ini_sys.w_string, ini_sys, hud, l[1], l[2], "")
 		if not ok then
+			invalidate_ini_caches(hud, lines)
 			seal_ini()
 			printf("! [zbc_weapon_pos] cannot write [%s] %s", hud, l[1])
 			return false
 		end
 	end
+	invalidate_ini_caches(hud, lines)
 	seal_ini()
 	ini_state[hud] = key
 	return true
 end
 
-local function apply_memory()
-	local hud, wpn, sec = active_hud()
-	if not hud then return end
+local function has_orig_marker(hud)
+	return ltx_read(hud, ORIG_POS .. "_16x9") ~= nil or ltx_read(hud, ORIG_POS) ~= nil
+end
+
+local function apply_memory(force)
+	local hud, wpn, sec, cls = active_hud()
+	if not hud then
+		cur_target, last_vec_key = nil, nil
+		return
+	end
+	local st = weapon_state(wpn)
+	local eh = effective_hud(wpn, hud, cls)
+	local on = bodycam_on()
+	local wide = widescreen()
+	local pos, rot = target(ltx_read, eh, wide, cfg, on, cls)
+	if st ~= 2 and st ~= 3 then
+		cur_target = pos and { hud = eh, base_hud = hud, pos = pos, rot = rot } or nil
+	end
 	-- The rebuild restarts the idle animation: only at the hip, idle (0), not aiming.
 	-- An unreadable state counts as idle so a missing method can't silently block everything.
-	local st = weapon_state(wpn)
 	if (st ~= nil and st ~= 0) or aiming() then return end
-	local on = bodycam_on()
 	local key = state_key(cfg, on)
-	local id = wpn:id()
-	if obj_state[id] == key and ini_state[hud] == key then return end
+	local wid = wpn.id and wpn:id() or sec
+	local vec_key = tostring(wid) .. "|" .. eh .. "|" .. key .. (wide and "|w" or "|n")
+	if eh ~= hud and not (key == "orig" and not has_orig_marker(eh)) then
+		write_ini(eh, on, key, cls)
+	end
+	if hud_state[hud] == key and ini_state[hud] == key then
+		if pos and (force or vec_key ~= last_vec_key) then
+			push_adjust_slot5(pos, rot)
+			last_vec_key = vec_key
+		end
+		return
+	end
 	-- never rewritten in this game run: ini and HUD data already hold the originals
-	if key == "orig" and ltx_read(hud, ORIG_POS .. "_16x9") == nil then
-		obj_state[id] = key
+	if key == "orig" and not has_orig_marker(hud) then
+		hud_state[hud], ini_state[hud] = key, key
+		if pos and (force or vec_key ~= last_vec_key) then
+			push_adjust_slot5(pos, rot)
+			last_vec_key = vec_key
+		end
 		return
 	end
 	local wrote = ini_state[hud] ~= key
-	if not write_ini(hud, on, key) then return end
-	if obj_state[id] == key then return end
+	if not write_ini(hud, on, key, cls) then return end
+	if not wrote and hud_state[hud] == key then
+		if pos then
+			push_adjust_slot5(pos, rot)
+			last_vec_key = vec_key
+		end
+		return
+	end
 	local ok, err = pcall(hud_adjust.remove_hud_model, sec)
-	if ok then obj_state[id] = key end
+	if ok then hud_state[hud] = key end
+	if pos then
+		push_adjust_slot5(pos, rot)
+		last_vec_key = vec_key
+	end
 	log("%s [%s] -> %s, ini %s, hud rebuild %s%s", sec, hud, key, wrote and "written" or "unchanged",
 		ok and "done" or "FAILED", ok and "" or (": " .. tostring(err)))
 end
 
 -- Sections this session rewrote go back to their originals (new HUD data then loads vanilla).
 local function restore_memory()
-	for hud, key in pairs(ini_state) do
-		if key ~= "orig" then write_ini(hud, false, "orig") end
+	local hud, wpn, _, cls = active_hud()
+	if hud then
+		local eh = effective_hud(wpn, hud, cls)
+		local pos, rot = target(ltx_read, eh, widescreen(), cfg, false, cls)
+		if pos then push_adjust_slot5(pos, rot) end
+	end
+	for h, key in pairs(ini_state) do
+		if key ~= "orig" then write_ini(h, false, "orig", hud_class[h]) end
 	end
 	seal_ini()
-	obj_state = {}
+	hud_state = {}
+	cur_target, last_vec_key = nil, nil
 end
 
 ---------------------------------------------------------------------------------------------------
 -- Weapon Cover Tilt: near walls it turns global HUD-adjust mode on and copies slot 5 from the ltx.
--- The memory backend's ltx already holds the pose; the offset backend re-copies its target.
+-- Re-copy cur_target onto slot 5 on both backends so cached/adjusted vectors never snap to stale poses.
 ---------------------------------------------------------------------------------------------------
 
 local function hook_wct()
@@ -369,12 +461,10 @@ local function hook_wct()
 	m._zbc_wp_hooked = true
 	m.reset_wpn_hud = function(sec, ...)
 		local r = orig(sec, ...)
-		if backend == "offset" and cur_target and hud_adjust and hud_adjust.set_vector then
+		if cur_target and hud_adjust and hud_adjust.set_vector then
 			local hud = sec and ltx_read(sec, "hud")
-			if hud == cur_target.hud then
-				local p, q = cur_target.pos, cur_target.rot
-				pcall(hud_adjust.set_vector, 0, 5, p[1], p[2], p[3])
-				pcall(hud_adjust.set_vector, 1, 5, q[1], q[2], q[3])
+			if hud and (hud == cur_target.hud or hud == cur_target.base_hud) then
+				push_adjust_slot5(cur_target.pos, cur_target.rot)
 			end
 		end
 		return r
@@ -389,7 +479,7 @@ local function apply(force)
 	if backend == "offset" then
 		apply_offset(force)
 	elseif backend == "memory" then
-		apply_memory()
+		apply_memory(force)
 	end
 end
 
@@ -425,9 +515,10 @@ end
 
 local function actor_on_net_destroy()
 	if backend == "offset" then
-		local hud = active_hud()
+		local hud, wpn, _, cls = active_hud()
 		if hud then
-			local pos, rot = target(ltx_read, hud, widescreen(), cfg, false)
+			local eh = effective_hud(wpn, hud, cls)
+			local pos, rot = target(ltx_read, eh, widescreen(), cfg, false, cls)
 			if pos then write_offset(pos, rot) end
 		end
 		last_key, cur_target = nil, nil

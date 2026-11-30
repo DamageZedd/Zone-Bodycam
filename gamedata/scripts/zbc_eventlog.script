@@ -19,19 +19,23 @@ HIT_GAP        = 5           -- seconds between two HIT TAKEN tags
 ENGAGEMENT_GAP = 600         -- seconds of quiet separating distinct engagements for Body 5 summary
 
 TAG_BY_KIND = {
-	shots          = "SHOT FIRED",
-	hit            = "HIT TAKEN",
-	kill           = "KILL",
-	down           = "OFFICER DOWN",
-	contact        = "CONTACT",
-	ident          = "IDENTIFIED",
-	storm          = "EMISSION",
-	signal         = "SIGNAL TRIGGER",
-	signal_trigger = "SIGNAL TRIGGER",
-	mute           = "AUDIO MUTE",
-	audio_mute     = "AUDIO MUTE",
-	found_footage  = "FOUND FOOTAGE",
-	signal_lost    = "SIGNAL LOST",
+	shots            = "SHOT FIRED",
+	hit              = "HIT TAKEN",
+	kill             = "KILL",
+	down             = "OFFICER DOWN",
+	contact          = "CONTACT",
+	ident            = "IDENTIFIED",
+	storm            = "EMISSION",
+	signal           = "SIGNAL TRIGGER",
+	signal_trigger   = "SIGNAL TRIGGER",
+	mute             = "AUDIO MUTE",
+	audio_mute       = "AUDIO MUTE",
+	found_footage    = "FOUND FOOTAGE",
+	signal_lost      = "SIGNAL LOST",
+	intel            = "INTEL UPLOAD",
+	companion_hit    = "SQUAD ALERT",
+	companion_down   = "OFFICER DOWN",
+	high_tier_mutant = "HIGH-TIER CONTACT",
 }
 
 history = {}                 -- { real, clock, rec, kind, tag, text, show, weapon, target, location, is_mutant, meta }
@@ -59,7 +63,7 @@ local function game_clock()
 	return string.format("%02d:%02d", h, m)
 end
 
-local function enabled()
+function enabled()
 	return zbc_bodycam and zbc_bodycam.fx_enabled and zbc_bodycam.fx_enabled()
 		and zbc_bodycam.fx_option and zbc_bodycam.fx_option("event_log")
 end
@@ -118,6 +122,14 @@ end
 -- optional meta: { weapon = ..., target = ..., location = ..., is_mutant = ..., tag = ... }
 function add(kind, text, show, real, clock, rec, meta)
 	real = real or now_s()
+	-- Avoid duplicating OFFICER DOWN when both on_death ("down") and Respond ("companion_down") fire on the same death.
+	if kind == "companion_down" and last["down"] and (real - last["down"]) < 2.0 then
+		last["companion_down"] = real
+		return history[#history]
+	elseif kind == "down" and last["companion_down"] and (real - last["companion_down"]) < 2.0 then
+		last["down"] = real
+		return history[#history]
+	end
 	local m = copy_meta(meta)
 	local tag = (m and m.tag and upper(m.tag)) or tag_for(kind)
 	if text == nil or text == "" then text = tag end
@@ -225,11 +237,11 @@ function build_incident_summary(events, tier)
 	events = events or history
 	if type(events) ~= "table" or #events == 0 then
 		local empty_stats = {
-			location = "UNKNOWN SECTOR", duration_s = 0, shots = 0, hits = 0,
+			location = tr("st_zbc_brief_unknown_loc", "UNKNOWN SECTOR"), duration_s = 0, shots = 0, hits = 0,
 			kills = 0, mutants = 0, officer_down = 0, signal_triggers = 0,
 			emissions = 0, audio_mutes = 0, found_footage = 0, event_count = 0,
 		}
-		return "DRAFT ONE BRIEF | NO INCIDENT EVENTS RECORDED", empty_stats
+		return tr("st_zbc_brief_title", "DRAFT ONE BRIEF") .. " | " .. tr("st_zbc_brief_empty", "NO INCIDENT EVENTS RECORDED"), empty_stats
 	end
 
 	-- Slice to the latest engagement (split on ENGAGEMENT_GAP seconds of quiet)
@@ -281,7 +293,7 @@ function build_incident_summary(events, tier)
 			elseif k == "kill" or tg == "KILL" then
 				stats.kills = stats.kills + 1
 				if is_mutant_event(e) then stats.mutants = stats.mutants + 1 end
-			elseif k == "down" or tg == "OFFICER DOWN" then
+			elseif k == "down" or k == "companion_down" or tg == "OFFICER DOWN" then
 				stats.officer_down = stats.officer_down + 1
 			elseif k == "signal" or k == "signal_trigger" or tg == "SIGNAL TRIGGER" then
 				stats.signal_triggers = stats.signal_triggers + 1
@@ -296,25 +308,25 @@ function build_incident_summary(events, tier)
 	end
 
 	stats.duration_s = (first_t and last_t and last_t >= first_t) and (last_t - first_t) or 0
-	stats.location = upper(stats.location or current_location() or "UNKNOWN SECTOR")
+	stats.location = upper(stats.location or current_location() or tr("st_zbc_brief_unknown_loc", "UNKNOWN SECTOR"))
 
-	local kill_part = string.format("KILLS: %d", stats.kills)
+	local kill_part = string.format("%s: %d", tr("st_zbc_brief_kills", "KILLS"), stats.kills)
 	if stats.mutants > 0 then
-		kill_part = kill_part .. string.format(" (%d MUTANT)", stats.mutants)
+		kill_part = kill_part .. string.format(" (%d %s)", stats.mutants, tr("st_zbc_brief_mutant", "MUTANT"))
 	end
 
 	local segments = {
-		"DRAFT ONE BRIEF",
-		"LOC: " .. stats.location,
-		"DUR: " .. fmt_duration(stats.duration_s),
-		"SHOTS: " .. stats.shots,
-		"HITS: " .. stats.hits,
+		tr("st_zbc_brief_title", "DRAFT ONE BRIEF"),
+		tr("st_zbc_brief_loc", "LOC") .. ": " .. stats.location,
+		tr("st_zbc_brief_dur", "DUR") .. ": " .. fmt_duration(stats.duration_s),
+		tr("st_zbc_brief_shots", "SHOTS") .. ": " .. stats.shots,
+		tr("st_zbc_brief_hits", "HITS") .. ": " .. stats.hits,
 		kill_part,
-		"SIGNAL TRIGGERS: " .. stats.signal_triggers,
+		tr("st_zbc_brief_sig", "SIG") .. ": " .. stats.signal_triggers,
 	}
-	if stats.officer_down > 0 then segments[#segments + 1] = "ALLY DOWN: " .. stats.officer_down end
-	if stats.emissions > 0 then segments[#segments + 1] = "EMISSION" end
-	if stats.audio_mutes > 0 then segments[#segments + 1] = "MUTE: " .. stats.audio_mutes end
+	if stats.officer_down > 0 then segments[#segments + 1] = tr("st_zbc_brief_ally_down", "ALLY DOWN") .. ": " .. stats.officer_down end
+	if stats.emissions > 0 then segments[#segments + 1] = tr("st_zbc_brief_emission", "EMISSION") end
+	if stats.audio_mutes > 0 then segments[#segments + 1] = tr("st_zbc_brief_mute", "MUTE") .. ": " .. stats.audio_mutes end
 
 	return table.concat(segments, " | "), stats
 end
@@ -435,6 +447,29 @@ function found_footage(rec, location, meta)
 	local label = tr("st_zbc_ev_found_footage", "Found footage")
 	if m.target and m.target ~= "" then label = label .. ": " .. upper(m.target) end
 	return add("found_footage", label, true, nil, nil, nil, m)
+end
+
+-- Intel upload event (from zbc_intel.script; dedicated "intel" kind, not counted as signal_triggers)
+function intel_upload(text, target, location, meta)
+	if not enabled() then return nil end
+	local m = copy_meta(meta) or {}
+	m.target = m.target or target
+	m.location = m.location or location or current_location()
+	local label = (type(text) == "string" and text ~= "") and text or tr("st_zbc_ev_intel", "Intel uploaded")
+	return add("intel", label, true, nil, nil, nil, m)
+end
+
+-- Axon Respond alert event (enabled-gated and deduplicated against on_death OFFICER DOWN)
+function respond_alert(kind, text, location, meta)
+	if not enabled() then return nil end
+	local k = (type(kind) == "string" and kind ~= "") and kind or "companion_hit"
+	local m = copy_meta(meta) or {}
+	m.location = m.location or location or current_location()
+	local fallback = (k == "high_tier_mutant") and tr("st_zbc_ev_high_tier", "High-tier contact")
+		or (k == "companion_down") and tr("st_zbc_ev_officer_down", "Officer down")
+		or tr("st_zbc_ev_squad_alert", "Squad alert")
+	local label = (type(text) == "string" and text ~= "") and text or fallback
+	return add(k, label, true, nil, nil, nil, m)
 end
 
 function on_game_start()

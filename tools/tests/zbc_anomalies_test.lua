@@ -21,8 +21,12 @@ local function read(path)
 	return s
 end
 
-local function load_anomalies(bus_mock, db_mock)
-	local env = setmetatable({ shader_bus = bus_mock, db = db_mock }, { __index = _G })
+local function load_anomalies(bus_mock, db_mock, extras)
+	local env = { shader_bus = bus_mock, db = db_mock }
+	if type(extras) == "table" then
+		for k, v in pairs(extras) do env[k] = v end
+	end
+	setmetatable(env, { __index = _G })
 	local chunk = assert(loadfile("gamedata/scripts/zbc_anomalies.script"))
 	setfenv(chunk, env)
 	local ok, err = pcall(chunk)
@@ -223,6 +227,122 @@ do
 	})
 	local el_c, th_c = camp_only.detect_anomaly_proximity(actor)
 	check(el_c == 0 and th_c == 0, "campfire is ignored by anomaly proximity detector")
+
+	-- Regression #1: Real Anomaly db.anomaly_by_name stores luabind userdata binders (.object)
+	-- and db.zone_by_name stores userdata game_objects whose .object is an inventory method (function)
+	if type(newproxy) == "function" then
+		local ud_inner = newproxy(true)
+		getmetatable(ud_inner).__index = {
+			id       = function() return 101 end,
+			section  = function() return "zone_mine_static_strong" end,
+			name     = function() return "ud_electro_1" end,
+			position = function() return vec(3.0, 0, 0) end,
+			object   = function() return nil end, -- mimics game_object:object(name)
+		}
+		local ud_binder = newproxy(true)
+		getmetatable(ud_binder).__index = { object = ud_inner }
+		check(type(ud_binder) == "userdata" and type(ud_inner) == "userdata", "test uses genuine Lua userdata")
+
+		local ud_zone = newproxy(true)
+		getmetatable(ud_zone).__index = {
+			id       = function() return 102 end,
+			section  = function() return "zone_mine_vapour_average" end,
+			name     = function() return "ud_vapour_1" end,
+			position = function() return vec(0, 0, 3.0) end,
+			object   = function() return nil end,
+		}
+
+		local mod_ud = load_anomalies(nil, {
+			anomaly_by_name = { ud_electro_1 = ud_binder },
+			zone_by_name    = { ud_vapour_1  = ud_zone },
+		})
+		local el_u, th_u = mod_ud.detect_anomaly_proximity(actor)
+		check(el_u > 0.80 and el_u < 0.92, "userdata binder in db.anomaly_by_name unwraps .object (" .. el_u .. ")")
+		check(th_u > 0.80 and th_u < 0.88, "userdata game_object with function .object works in db.zone_by_name (" .. th_u .. ")")
+	end
+
+	-- Regression #2a: classify_anomaly handles GAMMA sections and excludes zone_flame_small campfires
+	check(mod_nil.classify_anomaly("zone_flame_small") == nil, "zone_flame_small campfire excluded")
+	check(mod_nil.classify_anomaly("zone_flame_small_0003") == nil, "numbered zone_flame_small campfire excluded")
+	check(mod_nil.classify_anomaly("zone_mine_static_average") == "electro", "zone_mine_static classified as electro")
+	check(mod_nil.classify_anomaly("zone_mine_flash_weak") == "electro", "zone_mine_flash classified as electro")
+	check(mod_nil.classify_anomaly("zone_mine_vapour_strong") == "thermal", "zone_mine_vapour classified as thermal")
+
+	-- Regression #2b: Disabled dynamic anomalies (bind_anomaly_field & DAO drx_da_main) are filtered out
+	local mod_dis = load_anomalies(nil, {
+		zone_by_name = {
+			dyn_off = {
+				id       = function() return 201 end,
+				section  = function() return "zone_mine_static_strong" end,
+				name     = function() return "dyn_off" end,
+				position = function() return vec(2.5, 0, 0) end,
+			},
+			dao_off = {
+				id       = function() return 202 end,
+				section  = function() return "zone_zharka_static_strong" end,
+				name     = function() return "dao_off" end,
+				position = function() return vec(0, 0, 2.5) end,
+			},
+			dao_lvl_off = {
+				id       = function() return 203 end,
+				section  = function() return "zone_mine_flash_strong" end,
+				name     = function() return "dao_lvl_off" end,
+				position = function() return vec(2.5, 0, 0) end,
+			},
+		},
+	}, {
+		level = { name = function() return "l01_escape" end },
+		bind_anomaly_field = { dyn_anomalies = { l01_escape = { [201] = false } } },
+		drx_da_main = {
+			updated_anomaly_levels = {
+				l01_escape = {
+					disabled = false,
+					anomalies_properties = { [202] = { active = false }, [203] = { active = true } },
+				},
+			},
+		},
+	})
+	local el_d1, th_d1 = mod_dis.detect_anomaly_proximity(actor, nil, true)
+	check(el_d1 > 0.85, "active DAO anomaly 203 detected while dyn_off 201 is filtered (" .. el_d1 .. ")")
+	check(th_d1 == 0, "DAO inactive anomaly 202 is filtered out (" .. th_d1 .. ")")
+	-- Now mark entire DAO level disabled -> 203 should also be filtered out
+	mod_dis.drx_da_main.updated_anomaly_levels.l01_escape.disabled = true
+	local el_d2, th_d2 = mod_dis.detect_anomaly_proximity(actor, nil, true)
+	check(el_d2 == 0 and th_d2 == 0, "DAO level disabled=true filters DAO anomalies cleanly")
+
+	-- Regression #2c: 3 Hz throttle (0.33s cache), force/reset bypass, and cfg.anomaly_artifacts=false skip
+	local now_ms = 1000
+	local pos_calls = 0
+	local anom_x = 3.0
+	local mod_thr = load_anomalies(nil, {
+		anomaly_by_name = {
+			e1 = {
+				object = {
+					section  = function() return "zone_mine_electric_strong" end,
+					name     = function() return "e1" end,
+					position = function() pos_calls = pos_calls + 1; return vec(anom_x, 0, 0) end,
+				},
+			},
+		},
+	}, {
+		time_global = function() return now_ms end,
+	})
+	local e_t1 = select(1, mod_thr.detect_anomaly_proximity(actor))
+	check(e_t1 > 0.80 and pos_calls == 1, "first proximity scan runs immediately (" .. pos_calls .. ")")
+	anom_x = 50.0
+	now_ms = 1100 -- 0.10s < 0.33s -> throttled cache hit
+	local e_t2 = select(1, mod_thr.detect_anomaly_proximity(actor))
+	check(e_t2 == e_t1 and pos_calls == 1, "sub-0.33s call returns cached proximity without rescanning")
+	local e_t3 = select(1, mod_thr.detect_anomaly_proximity(actor, nil, true))
+	check(e_t3 == 0 and pos_calls == 2, "force=true bypasses throttle cache")
+	anom_x = 3.0
+	now_ms = 1450 -- 0.35s >= 0.33s -> automatic rescan
+	local e_t4 = select(1, mod_thr.detect_anomaly_proximity(actor))
+	check(e_t4 > 0.80 and pos_calls == 3, "elapsed >= 0.33s triggers automatic rescan")
+	-- cfg.anomaly_artifacts = false skips scan immediately
+	now_ms = 2000
+	local e_off, th_off = mod_thr.detect_anomaly_proximity(actor, { anomaly_artifacts = false })
+	check(e_off == 0 and th_off == 0 and pos_calls == 3, "cfg.anomaly_artifacts=false skips proximity scan with 0 calls")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -295,19 +415,33 @@ do
 	local _, taps = lens:gsub("SampleLevel", "")
 	check(taps == 11, "zbc_lens.h keeps exact 11 SampleLevel taps (9 + the 4-tap spectral CA of the fx quality pass) (" .. taps .. ")")
 
-	-- OSD tag rendering in zbc_osd.h (all 5 tags present and gated inside SHADER_BUS >= 7)
+	-- OSD tag rendering in zbc_osd.h (all 5 tags present, on Row 1 to the right of REC/EVENT, gated inside SHADER_BUS >= 7)
 	check(osd:find("zbc_osd_tag_code%(", 1, false) ~= nil, "zbc_osd.h defines zbc_osd_tag_code()")
 	check(osd:find("zbc_osd_tag_char%(", 1, false) ~= nil, "zbc_osd.h defines zbc_osd_tag_char()")
 	check(osd:find("bus_zbc_ext%.w", 1, false) ~= nil, "zbc_osd.h reads bus_zbc_ext.w")
+	check(osd:find("top_v %+ em_v %- pad_v", 1, false) == nil and osd:find("top_v %+ em_v %- %(5%.0 / 64%.0%)", 1, false) == nil,
+		"zbc_osd.h no longer places status tag on Row 2 (avoids Event Log Line 1 collision)")
+	check(osd:find("x0_u %+ %(float%)%(len %+ 1u%) %* adv_u", 1, false) ~= nil,
+		"zbc_osd.h places status tag on Row 1 to the right of REC/EVENT")
 	for _, tag in ipairs({ "SIGNAL", "MUTE", "BUF", "SYNC", "ALERT" }) do
 		check(osd:find(tag, 1, true) ~= nil, "zbc_osd.h includes tag " .. tag)
 	end
 
-	-- Both postprocess shaders wire zbc_ext_uv and zbc_ext_pass before zbc_osd_composite with 0 extra taps
+	-- zbc_lens.h compression detail & OSD mosquito-ring guards
+	check(lens:find("bus_zbc_sensor%.y > 0%.001", 1, false) ~= nil,
+		"zbc_lens_sample keeps low-pass taps when compression is active even with sharpen == 0")
+	check(lens:find("%* %(1%.0 %- osd_mask%)", 1, false) ~= nil,
+		"zbc_sensor_pass gates mosquito ringing on (1.0 - osd_mask)")
+
+	-- Both postprocess shaders gate optics/ext on ZBC_ACTIVE, use un-rippled zbc_valid on ripples, and mask OSD from sensor_pass
 	for _, path in ipairs({ "gamedata/shaders/r3/postprocess.ps", "gamedata/shaders/r3/postprocess_cm.ps" }) do
 		local src = read(path)
 		check(src:find("zbc_ext_uv", 1, true) ~= nil, path .. " calls zbc_ext_uv")
 		check(src:find("zbc_ext_pass", 1, true) ~= nil, path .. " calls zbc_ext_pass")
+		check(src:find("ZBC_ACTIVE && ZBC_EXT_UV", 1, true) ~= nil, path .. " gates zbc_ext_uv on ZBC_ACTIVE")
+		check(src:find("ZBC_ACTIVE && ZBC_EXT_COLOR", 1, true) ~= nil, path .. " gates zbc_ext_pass on ZBC_ACTIVE")
+		check(src:find("zbc_valid%(I%.Tex0%)", 1, false) ~= nil, path .. " evaluates un-rippled zbc_valid(I.Tex0) when UV ripples active")
+		check(src:find("scene_vis %*% %(1%.0 %- osd_mask%)", 1, false) ~= nil, path .. " masks osd_mask out of zbc_sensor_pass scene_k")
 		check(src:find("zbc_osd_composite") > src:find("zbc_ext_pass"), path .. " draws OSD on top of zbc_ext_pass")
 		check(not src:find("SampleLevel"), path .. " adds zero SampleLevel taps")
 	end

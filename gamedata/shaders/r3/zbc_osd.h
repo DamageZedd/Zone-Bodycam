@@ -258,7 +258,7 @@ uint zbc_rec_char(uint i, uint secs, uint nh)
 	return 48u + s % 10u;
 }
 
-// Shader-side status tag below the top-left REC/EVENT line (bus_zbc_ext.w):
+// Shader-side status tag on Row 1 to the right of the top-left REC/EVENT line (bus_zbc_ext.w):
 // 0 = none, 1 = SIGNAL, 2 = MUTE, 3 = BUF, 4 = SYNC, 5 = ALERT
 uint zbc_osd_tag_code()
 {
@@ -340,76 +340,78 @@ float4 zbc_rec_eval(float2 uv_s, float text_op, float2 asp)
 		}
 	}
 
-	// 2. Text, left-aligned after the dot
+	// 2. Text ("REC HH:MM:SS [EVENT]") + optional Row-1 status tag to the right (bus_zbc_ext.w: SIGNAL / MUTE / BUF / SYNC / ALERT)
 	float adv_u    = (33.0 / 64.0) * em_u;
 	float cell_w_u = (43.0 / 64.0) * em_u;
 	float cell_h_v = (81.0 / 64.0) * em_v;
 	float pad_u    = (5.0 / 64.0) * em_u;
 	float pad_v    = (5.0 / 64.0) * em_v;
 	float y0_v     = top_v - pad_v;
-	if (bus_zbc_rec.x > 0.5 && uv_s.y >= y0_v && uv_s.y < y0_v + cell_h_v)
+	if (uv_s.y >= y0_v && uv_s.y < y0_v + cell_h_v)
 	{
-		uint  secs  = (uint)clamp(bus_zbc_rec.z, 0.0, 3599999.0);
-		uint  nh    = zbc_rec_hdigits(secs);
-		uint  len   = zbc_rec_len(nh);
-		float ev_op = saturate(bus_zbc_event.y);                             // " EVENT" blinks; the length stays
-		float x0_u  = left_u + 2.0 * half_v / asp.x + ZBC_REC_GAP * em_u - pad_u;
-		float end_u = x0_u + (float)(len - 1u) * adv_u + cell_w_u;
-		if (uv_s.x >= x0_u && uv_s.x < end_u)
+		float gy   = (uv_s.y - y0_v) / cell_h_v;
+		float x0_u = left_u + 2.0 * half_v / asp.x + ZBC_REC_GAP * em_u - pad_u;
+		uint  len  = 0u;
+		if (bus_zbc_rec.x > 0.5)
 		{
-			float gy = (uv_s.y - y0_v) / cell_h_v;
-			int   c0 = (int)floor((uv_s.x - x0_u) / adv_u);
-			[loop] for (int dc = -1; dc <= 0; dc++)
+			uint  secs  = (uint)clamp(bus_zbc_rec.z, 0.0, 3599999.0);
+			uint  nh    = zbc_rec_hdigits(secs);
+			len         = zbc_rec_len(nh);
+			float ev_op = saturate(bus_zbc_event.y);                             // " EVENT" blinks; the length stays
+			float end_u = x0_u + (float)(len - 1u) * adv_u + cell_w_u;
+			if (uv_s.x >= x0_u && uv_s.x < end_u)
 			{
-				int ci = c0 + dc;
-				if (ci >= 0 && ci < (int)len)
+				int c0 = (int)floor((uv_s.x - x0_u) / adv_u);
+				[loop] for (int dc = -1; dc <= 0; dc++)
 				{
-					float cx0 = x0_u + (float)ci * adv_u;
-					if (uv_s.x >= cx0 && uv_s.x < cx0 + cell_w_u)
+					int ci = c0 + dc;
+					if (ci >= 0 && ci < (int)len)
 					{
-						uint   ch    = zbc_rec_char((uint)ci, secs, nh);
-						float2 la    = zbc_osd_glyph_sample(ch, float2((uv_s.x - cx0) / cell_w_u, gy));
-						float  src_a = saturate(la.y * text_op * (((uint)ci >= 10u + nh) ? ev_op : 1.0));
-						if (src_a > 0.0001)
+						float cx0 = x0_u + (float)ci * adv_u;
+						if (uv_s.x >= cx0 && uv_s.x < cx0 + cell_w_u)
 						{
-							acc.rgb = la.xxx * src_a + acc.rgb * (1.0 - src_a);
-							acc.a   = src_a + acc.a * (1.0 - src_a);
+							uint   ch    = zbc_rec_char((uint)ci, secs, nh);
+							float2 la    = zbc_osd_glyph_sample(ch, float2((uv_s.x - cx0) / cell_w_u, gy));
+							float  src_a = saturate(la.y * text_op * (((uint)ci >= 10u + nh) ? ev_op : 1.0));
+							if (src_a > 0.0001)
+							{
+								acc.rgb = la.xxx * src_a + acc.rgb * (1.0 - src_a);
+								acc.a   = src_a + acc.a * (1.0 - src_a);
+							}
 						}
 					}
 				}
 			}
 		}
-	}
 
-	// 3. Status tag directly below the REC/EVENT line (bus_zbc_ext.w: SIGNAL / MUTE / BUF / SYNC / ALERT)
-	uint  tag_code = zbc_osd_tag_code();
-	float tag_y0_v = top_v + em_v - pad_v;
-	if (tag_code > 0u && text_op > 0.001 && uv_s.y >= tag_y0_v && uv_s.y < tag_y0_v + cell_h_v)
-	{
-		uint  tlen   = zbc_osd_tag_len(tag_code);
-		float tx0_u  = (bus_zbc_rec.x > 0.5)
-		             ? (left_u + 2.0 * half_v / asp.x + ZBC_REC_GAP * em_u - pad_u)
-		             : (left_u - pad_u);
-		float tend_u = tx0_u + (float)(tlen - 1u) * adv_u + cell_w_u;
-		if (uv_s.x >= tx0_u && uv_s.x < tend_u)
+		// 3. Status tag on Row 1 to the right of REC/EVENT (matches HUD sig_line; avoids Row-2 Event Log collision)
+		uint tag_code = zbc_osd_tag_code();
+		if (tag_code > 0u && text_op > 0.001)
 		{
-			float gy = (uv_s.y - tag_y0_v) / cell_h_v;
-			int   c0 = (int)floor((uv_s.x - tx0_u) / adv_u);
-			[loop] for (int dc = -1; dc <= 0; dc++)
+			uint  tlen   = zbc_osd_tag_len(tag_code);
+			float tx0_u  = (bus_zbc_rec.x > 0.5)
+			             ? (x0_u + (float)(len + 1u) * adv_u)
+			             : (left_u - pad_u);
+			float tend_u = tx0_u + (float)(tlen - 1u) * adv_u + cell_w_u;
+			if (uv_s.x >= tx0_u && uv_s.x < tend_u)
 			{
-				int ci = c0 + dc;
-				if (ci >= 0 && ci < (int)tlen)
+				int c0 = (int)floor((uv_s.x - tx0_u) / adv_u);
+				[loop] for (int dc = -1; dc <= 0; dc++)
 				{
-					float cx0 = tx0_u + (float)ci * adv_u;
-					if (uv_s.x >= cx0 && uv_s.x < cx0 + cell_w_u)
+					int ci = c0 + dc;
+					if (ci >= 0 && ci < (int)tlen)
 					{
-						uint   ch    = zbc_osd_tag_char(tag_code, (uint)ci);
-						float2 la    = zbc_osd_glyph_sample(ch, float2((uv_s.x - cx0) / cell_w_u, gy));
-						float  src_a = saturate(la.y * text_op);
-						if (src_a > 0.0001)
+						float cx0 = tx0_u + (float)ci * adv_u;
+						if (uv_s.x >= cx0 && uv_s.x < cx0 + cell_w_u)
 						{
-							acc.rgb = la.xxx * src_a + acc.rgb * (1.0 - src_a);
-							acc.a   = src_a + acc.a * (1.0 - src_a);
+							uint   ch    = zbc_osd_tag_char(tag_code, (uint)ci);
+							float2 la    = zbc_osd_glyph_sample(ch, float2((uv_s.x - cx0) / cell_w_u, gy));
+							float  src_a = saturate(la.y * text_op);
+							if (src_a > 0.0001)
+							{
+								acc.rgb = la.xxx * src_a + acc.rgb * (1.0 - src_a);
+								acc.a   = src_a + acc.a * (1.0 - src_a);
+							}
 						}
 					}
 				}
@@ -505,10 +507,10 @@ void zbc_rec_composite(inout float3 image, float2 uv, float2 uv_o, float2 asp, f
 	{
 		uint  tlen = zbc_osd_tag_len(tag_code);
 		float tx0  = (bus_zbc_rec.x > 0.5)
-		           ? (left_u + (ZBC_REC_DOT_D + ZBC_REC_GAP) * em_u - (5.0 / 64.0) * em_u)
+		           ? (left_u + (ZBC_REC_DOT_D + ZBC_REC_GAP) * em_u + (float)(len + 1u) * (33.0 / 64.0) * em_u - (5.0 / 64.0) * em_u)
 		           : (left_u - (5.0 / 64.0) * em_u);
 		float tx1  = tx0 + (float)(tlen - 1u) * (33.0 / 64.0) * em_u + (43.0 / 64.0) * em_u;
-		float ty0  = top_v + em_v - (5.0 / 64.0) * em_v;
+		float ty0  = top_v - (5.0 / 64.0) * em_v;
 		float ty1  = ty0 + (81.0 / 64.0) * em_v;
 		r_min = min(r_min, float2(tx0, ty0));
 		r_max = max(r_max, float2(tx1, ty1));
@@ -579,7 +581,7 @@ void zbc_osd_right(inout float3 image, float2 uv, float2 uv_o, float2 asp, float
 void zbc_osd_composite(inout float3 image, float2 uv, inout float osd_mask)
 {
 	osd_mask = 0.0;
-	bool rec_on   = (bus_zbc_rec.x > 0.5 || bus_zbc_batt.x > 0.5 || zbc_osd_tag_code() > 0u) && uv.x <= 0.45 && uv.y <= 0.22;
+	bool rec_on   = (bus_zbc_rec.x > 0.5 || bus_zbc_batt.x > 0.5 || zbc_osd_tag_code() > 0u) && uv.x <= 0.50 && uv.y <= 0.22;
 	bool right_on = bus_zbc_osd_info.x > 0.5 && uv.x >= 0.55 && uv.y <= 0.22;
 	[branch] if (rec_on || right_on)
 	{

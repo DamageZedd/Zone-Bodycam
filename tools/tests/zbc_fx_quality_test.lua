@@ -53,7 +53,7 @@ check(math.abs(tier_px(480) - 2.25) < 1e-9, "Body 1 on 1080p: 2.25 screen px per
 check(cell(480) > cell(1080) and cell(1080) >= cell(1440) and cell(1440) == cell(2160),
 	"grain clumps: Body 1 coarsest, Body 4/5 at the pixel")
 check(lens:find("float  mb    = 16%.0 %* zbc_tier_px%(%)") ~= nil, "macroblocks are 16 recorded pixels")
-check(lens:find("float  shp = max%(zbc_tier_px%(%), 0%.75%) %* res") ~= nil, "sharpening radius = one recorded pixel")
+check(lens:find("float  shp = max%(zbc_tier_px%(%), 0%.75 %* res%)") ~= nil, "sharpening radius = one recorded pixel (linear at 4K)")
 
 ---------------------------------------------------------------------------------------------------
 -- Sensor noise model (mirror of zbc_grain's sigma)

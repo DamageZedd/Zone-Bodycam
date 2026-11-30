@@ -224,6 +224,7 @@ local fx_dark = 0            -- ambient darkness 0..1 from zbc_fx (used by zbc_o
 local prev_upd_t = nil
 local prev_weapon_id = false -- false until first update so initial load does not trigger Signal
 local prev_torch_on = nil
+local prev_sprint = false
 local optics_loaded = false
 local cur_flex_pov = false
 
@@ -622,7 +623,14 @@ function rec_tick()
 		rec.secs, seeded = rec_start_secs(load_var and load_var(actor, REC_VAR))
 	end
 	local before = floor(rec.secs)
-	if last then
+	-- Standby (BUF): the camera is buffering, not recording, so the REC clock waits
+	local buffering = false
+	local bfn = type(zbc_signal) == "table" and rawget(zbc_signal, "is_buffering")
+	if type(bfn) == "function" then
+		local okb, vb = pcall(bfn)
+		buffering = okb and vb and true or false
+	end
+	if last and not buffering then
 		local dt = now - last
 		if dt > 0 and dt < 1000 then rec.secs = rec.secs + dt / 1000 end   -- skip loading hitches
 	end
@@ -824,7 +832,7 @@ function actor_on_land(fall_speed)
 end
 
 function actor_on_weapon_fired(obj)
-	if not cfg.enabled then return end
+	if not cfg.enabled or dead then return end
 	if obj and db.actor and obj:id() ~= db.actor:id() then return end
 	if powered() then
 		local sfn = mod_fn(zbc_signal, "on_gunshot")
@@ -840,21 +848,34 @@ function actor_on_weapon_fired(obj)
 end
 
 local function read_shit_power(shit) return shit.power end
+local function read_shit_type(shit) return shit.type end
 
-function actor_on_before_hit(shit)
-	if not cfg.enabled then return end
+-- hit types that can physically scratch the lens glass (psy, radiation, chemical and burn ticks cannot)
+local function glass_hit(shit)
+	local ok, t = pcall(read_shit_type, shit)
+	if not (ok and t ~= nil and type(hit) == "table") then return true end   -- unknown type: assume physical
+	return t == hit.wound or t == hit.fire_wound or t == hit.strike or t == hit.explosion or t == hit.shock
+end
+
+function actor_on_before_hit(shit, bone_id, flags)
+	if not cfg.enabled or dead then return end
+	local cancelled = flags and flags.ret_value == false   -- another mod cancelled this hit
 	local ok, p = pcall(read_shit_power, shit)
 	local power = ok and tonumber(p) or 0.3
-	if powered() then
+	if powered() and not cancelled then
 		local sfn = mod_fn(zbc_signal, "on_hit")
 		if sfn then sfn(cur_tier, cfg) end
-		local ofn = mod_fn(zbc_optics, "on_heavy_hit")
-		if ofn then ofn(power, cur_tier, cfg) end
+		if glass_hit(shit) then
+			local ofn = mod_fn(zbc_optics, "on_heavy_hit")
+			if ofn then ofn(power, cur_tier, cfg) end
+		end
+		-- on_event shares the 0.35 s audio cooldown with on_signal, so one hit chimes once
 		if power >= 0.25 and cfg.event_marker then
 			local afn = mod_fn(zbc_audio, "on_event")
 			if afn then afn(cfg) end
 		end
 	end
+	if cancelled then return end
 	if not (cfg.lens_enabled and S.ready) then return end
 	local k = min(max(power, 0.15), 1.5)
 	kick(rnd() * 0.12 * k, 0.08 * k, rnd() * 0.18 * k * cfg.roll)
@@ -1460,9 +1481,11 @@ function ZbcHud:RefreshLog(visible)
 	end
 end
 
+-- The short status tag for the shader (Shader Bus 7). While a Respond alert banner is up, the HUD
+-- draws it on the same row, so the shader draws no tag then (nothing doubled or overlapping).
 local function resolve_osd_tag()
 	local r_active = mod_fn(zbc_respond, "is_alert_active")
-	if r_active and r_active() then return "ALERT" end
+	if r_active and r_active() then return nil end
 	local sig_fn = mod_fn(zbc_signal, "get_osd_tag")
 	if sig_fn then
 		local t = sig_fn()
@@ -1869,6 +1892,7 @@ function actor_on_first_update()
 	prev_upd_t = nil
 	prev_weapon_id = false
 	prev_torch_on = nil
+	prev_sprint = false
 	cur_flex_pov = false
 	faces_was_on = false
 	if zbc_faces and zbc_faces.reset then zbc_faces.reset() end
@@ -1878,6 +1902,9 @@ function actor_on_first_update()
 	clear_send_cache()
 	cur_tier = read_tier()
 	load_settings()
+	-- the first standby/mute config sync after a load must not beep on spawn
+	local ssfn = mod_fn(zbc_signal, "sync_silent")
+	if ssfn then ssfn(cfg) end
 	if not optics_loaded then
 		local orfn = mod_fn(zbc_optics, "reset")
 		if orfn then orfn() end
@@ -2060,8 +2087,20 @@ function actor_on_update()
 			if prev_torch_on ~= nil and torch_on ~= prev_torch_on then
 				local lfn = mod_fn(zbc_signal, "on_light_toggle")
 				if lfn then lfn(cur_tier, cfg) end
+				-- a headlamp switched on in the dark blows the tiny sensor out for a moment
+				if torch_on and fx_dark > 0.4 then
+					local bfn = mod_fn(zbc_optics, "on_bright_flash")
+					if bfn then bfn(0.55, fx_dark, cur_tier, cfg) end
+				end
 			end
 			prev_torch_on = torch_on
+			-- sprinting with a weapon in hand counts as combat for Axon Signal (rising edge only)
+			local sprint_now = move_state("mcSprint") and act_item ~= nil and IsWeapon and IsWeapon(act_item) and true or false
+			if sprint_now and not prev_sprint then
+				local spfn = mod_fn(zbc_signal, "on_combat_sprint")
+				if spfn then spfn(cur_tier, cfg) end
+			end
+			prev_sprint = sprint_now
 		end
 		local sufn = mod_fn(zbc_signal, "update")
 		if sufn then sufn(upd_dt, cur_tier, cfg) end
@@ -2095,7 +2134,9 @@ function actor_on_update()
 	end
 	faces_update()
 	fx_update()
-	do
+	-- Optics and anomaly artifacts ride the same lens: with the lens off (intensity 0, no bus) they are
+	-- zeroed once instead of being re-sent every frame behind lens_off()
+	if lens_on and tokens then
 		local oufn = mod_fn(zbc_optics, "update")
 		if oufn then
 			local rain_f = (level and level.rain_factor and tonumber(level.rain_factor())) or 0
@@ -2103,23 +2144,29 @@ function actor_on_update()
 			local lname = level and level.name and level.name()
 			if zbc_fx and type(rawget(zbc_fx, "UNDERGROUND")) == "table" and lname and zbc_fx.UNDERGROUND[lname] then
 				indoors = true
-			elseif level and level.rain_hemi then
+			elseif type(GetEvent) == "function" and GetEvent("current_safe_cover") then
+				indoors = true
+			elseif rain_f > 0.05 and level and level.rain_hemi then
+				-- rain_hemi only means something while it rains (it stays 0 in dry weather)
 				local ok_h, h = pcall(level.rain_hemi)
 				if ok_h and type(h) == "number" and h < 0.1 then indoors = true end
 			end
 			local sprinting = move_state("mcSprint")
 			oufn(upd_dt, fx_dark, rain_f, indoors, sprinting, cur_tier, cfg)
 		end
-	end
-	if tokens then
 		local aufn = mod_fn(zbc_anomalies, "update")
 		if aufn then
 			local electro_prox, thermal_prox = 0, 0
 			local dpfn = mod_fn(zbc_anomalies, "detect_anomaly_proximity")
-			if dpfn then electro_prox, thermal_prox = dpfn(db.actor) end
+			if dpfn and cfg.anomaly_artifacts ~= false then electro_prox, thermal_prox = dpfn(db.actor, cfg) end
 			local osd_tag = (visible and (cfg.rec_timer or cfg.overlay)) and resolve_osd_tag() or nil
-			aufn(upd_dt, is_ads(), is_reloading(), has_flex_pov, electro_prox, thermal_prox, osd_tag, cfg)
+			aufn(upd_dt, is_ads(), is_reloading(), has_flex_pov, electro_prox or 0, thermal_prox or 0, osd_tag, cfg)
 		end
+	elseif tokens then
+		local zfn = mod_fn(zbc_optics, "zero")
+		if zfn then zfn() end
+		local azfn = mod_fn(zbc_anomalies, "zero")
+		if azfn then azfn() end
 	end
 	if HUD then
 		-- the lens exactly as the shader sees it, for placing ally markers
@@ -2212,11 +2259,18 @@ function on_key_press(key)
 		if not (Check_UI and Check_UI()) and not (actor_menu and actor_menu.last_mode and actor_menu.last_mode ~= 0) then
 			if powered() then
 				local rfn = mod_fn(zbc_item, "repair_lens_with_toolkit")
+				local msg_id = nil
 				if rfn then
-					rfn(db.actor)
+					local ok, why = rfn(db.actor)
+					msg_id = ok and "st_zbc_lens_repaired"
+						or (why == "no_kit" and "st_zbc_lens_no_kit")
+						or (why == "not_cracked" and "st_zbc_lens_not_cracked") or nil
 				else
 					local ofn = mod_fn(zbc_optics, "on_repair")
 					if ofn then ofn() end
+				end
+				if msg_id and actor_menu and actor_menu.set_msg then
+					actor_menu.set_msg(1, game.translate_string(msg_id), 3)
 				end
 			end
 		end
@@ -2274,6 +2328,14 @@ local function wire_intel_callbacks()
 			local afn = mod_fn(zbc_audio, "on_sync")
 			if afn then afn(cfg) end
 		end,
+		on_sell = function(ev)
+			local afn = mod_fn(zbc_audio, "on_sync")
+			if afn then afn(cfg) end
+			local ru = type(ev) == "table" and tonumber(ev.ru) or nil
+			if ru and ru > 0 and db.actor and news_manager and news_manager.relocate_money then
+				pcall(news_manager.relocate_money, db.actor, "in", ru)
+			end
+		end,
 	})
 end
 
@@ -2284,8 +2346,14 @@ wire_respond_callbacks = function()
 		on_alert = function(text, kind)
 			local afn = mod_fn(zbc_audio, "on_respond_alert")
 			if afn then afn(cfg) end
-			local efn = mod_fn(zbc_eventlog, "add")
-			if efn then efn(kind or "signal", text, true) end
+			-- respond_alert honours the event log switch; plain add is the fallback
+			local rfn = mod_fn(zbc_eventlog, "respond_alert")
+			if rfn then
+				rfn(kind or "signal", text)
+			else
+				local efn = mod_fn(zbc_eventlog, "add")
+				if efn then efn(kind or "signal", text, true) end
+			end
 		end,
 	})
 end
