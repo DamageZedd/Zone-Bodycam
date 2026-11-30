@@ -17,6 +17,9 @@
 - **Axon Flex POV head/helmet attachment** (`items_zbc_flex_pov.ltx`, `zbc_item.script`, `zbc_bodycam.script`): craftable `zbc_flex_pov` attachment for Body 4/5 that switches the OSD watermark to `AXON FLEX POV`, cuts chest sway by 60% (`0.4x`), and eliminates chest/weapon occlusion. Test: `tools/tests/zbc_flex_pov_test.lua`.
 - **Persistent lens crack repair & MCM reset** (`zbc_item.script`, `zbc_bodycam.script`, `zbc_bodycam_mcm.script`): battery swaps no longer clear hairline lens cracks on the same camera; cracks clear when switching cameras, using `repair_lens_key` (requires a basic/advanced/expert repair kit or cleaning kit when `zbc_item` is installed), or toggling the one-shot MCM `reset_lens_crack` option.
 
+### Fixed
+- **Recording timer starts at 00:00:00 on a new game** (`zbc_bodycam.script`): a playthrough without a saved timer no longer starts from the game time since the A-Life start date, which is not 0 on a GAMMA new game (with Real Time Zone it is the wall-clock hour, so a new game showed about 16 h). Loaded saves continue from their saved seconds; saves from before v1.0.1 now start at 0. Test: `tools/tests/zbc_rec_timer_new_game_test.lua`.
+
 ## v1.5.0 - 2026-11-26
 
 ### Changed
