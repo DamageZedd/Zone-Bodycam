@@ -699,4 +699,31 @@
   <string id="ui_mcm_zone_bodycam_psy_osd_corrupt_desc">
     <text>Heavy psy exposure glitches the timestamp and serial characters in the top-right OSD overlay.</text>
   </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos">
+    <text>Chest-cam weapon position</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_desc">
+    <text>Holds every gun, knife and binoculars lower and more centered, as a chest-mounted camera sees it. Works with every weapon automatically. Aiming stays vanilla. On newer exes it follows the bodycam live; on the Bodycam exes it writes a config file and needs a game restart.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_center">
+    <text>Centering</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_center_desc">
+    <text>How far the hip pose moves toward each weapon's own aim line. 0 = vanilla, 1 = dead center.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_lower">
+    <text>Lowering</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_lower_desc">
+    <text>How far the weapon drops, in metres. Keep it moderate so the weapon stays on screen.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_depth">
+    <text>Depth</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_depth_desc">
+    <text>Pushes the weapon away from (+) or toward (-) the camera, in metres.</text>
+  </string>
+  <string id="st_zbc_weapon_pos_restart">
+    <text>Zone Bodycam: weapon position updated. Restart the game to apply it.</text>
+  </string>
 </string_table>

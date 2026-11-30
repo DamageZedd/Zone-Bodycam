@@ -699,4 +699,31 @@
   <string id="ui_mcm_zone_bodycam_psy_osd_corrupt_desc">
     <text>—ильное пси-излучение искажает символы времени и серийного номера в правом верхнем углу экрана.</text>
   </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos">
+    <text>ѕоложение оружи€ (нагрудна€ камера)</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_desc">
+    <text>ƒержит всЄ оружие, ножи и бинокль ниже и ближе к центру, как их видит нагрудна€ камера. –аботает с любым оружием автоматически. ѕрицеливание не мен€етс€. Ќа новых exe следует за камерой сразу, на exe Bodycam записывает файл настроек и требует перезапуска игры.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_center">
+    <text>÷ентровка</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_center_desc">
+    <text>Ќасколько положение от бедра смещаетс€ к линии прицеливани€ самого оружи€. 0 = как в игре, 1 = точно по центру.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_lower">
+    <text>ќпускание</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_lower_desc">
+    <text>Ќасколько опускаетс€ оружие, в метрах. Ќе перестарайтесь, чтобы оружие оставалось в кадре.</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_depth">
+    <text>√лубина</text>
+  </string>
+  <string id="ui_mcm_zone_bodycam_weapon_pos_depth_desc">
+    <text>ќтодвигает оружие от камеры (+) или приближает (-), в метрах.</text>
+  </string>
+  <string id="st_zbc_weapon_pos_restart">
+    <text>Zone Bodycam: положение оружи€ обновлено. ѕерезапустите игру, чтобы применить.</text>
+  </string>
 </string_table>
