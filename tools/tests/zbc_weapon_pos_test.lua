@@ -264,6 +264,41 @@ do
 	local first = read(tmp)
 	check(first and first:find("![wpn_ak74_hud]", 1, true), "file has the weapon blocks")
 	check(wp.sync_config_file() == false, "unchanged content is not rewritten")
+	-- the same file checked out with LF is still "unchanged"
+	local lf = (first or ""):gsub("\r", "")
+	local f = io.open(tmp, "wb"); f:write(lf); f:close()
+	check(wp.sync_config_file() == false, "LF copy of the same content is not rewritten")
+	check(wp.same_text("a\r\nb\r\n", "a\nb\n") and not wp.same_text("a", nil), "CR-insensitive compare")
+	os.remove(tmp)
+end
+
+---------------------------------------------------------------------------------------------------
+-- 6b. The mod ships a header-only copy so MO2 writes into the mod folder, not overwrite
+---------------------------------------------------------------------------------------------------
+do
+	local wp = load_wp()
+	local shipped = read("gamedata/configs/mod_system_" .. "zbc_weapon_pos.ltx")
+	check(shipped ~= nil, "mod ships configs\\mod_system_zbc_weapon_pos.ltx")
+	check(wp.same_text(shipped, wp.HEADER), "shipped file is the empty (header-only) DLTX")
+	check(shipped and not shipped:find("%["), "shipped file overrides nothing")
+
+	-- a fresh install with the option off: the shipped header is left alone, no restart tip
+	local tmp = os.tmpname()
+	local fh = io.open(tmp, "wb"); fh:write(shipped or ""); fh:close()
+	local cbs, tips = {}, {}
+	local env = {
+		ini_sys = make_ini(sample_sections()),
+		ui_mcm = { get = function(path) if path == "zone_bodycam/weapon_pos" then return false end end },
+		getFS = function() return { update_path = function() return tmp end } end,
+		db = { actor = { active_item = function() return nil end } },
+		news_manager = { send_tip = function(_, id) tips[#tips + 1] = id end },
+		RegisterScriptCallback = function(name, fn) cbs[name] = fn end,
+		printf = function() end,
+	}
+	local wp2 = load_wp(env)
+	wp2.on_game_start()
+	cbs.actor_on_first_update()
+	check(read(tmp) == shipped and #tips == 0, "option off + shipped header: nothing rewritten, no restart tip")
 	os.remove(tmp)
 end
 
@@ -307,6 +342,13 @@ do
 	check(callbacks.actor_on_first_update and callbacks.actor_on_update and callbacks.actor_on_net_destroy
 		and callbacks.on_option_change, "registers first update, update, net destroy and option change")
 	check(wp.has_live(), "detects set_hud_offset")
+
+	-- an MCM apply from the main menu (before any level) must not write a DLTX on live exes
+	local db_actor_saved = env.db.actor
+	env.db.actor = nil
+	callbacks.on_option_change()
+	check(read(tmp) == nil, "main-menu MCM apply on live exes writes no config file")
+	env.db.actor = db_actor_saved
 
 	local function last_pair()
 		local p, r = writes[#writes - 1], writes[#writes]
