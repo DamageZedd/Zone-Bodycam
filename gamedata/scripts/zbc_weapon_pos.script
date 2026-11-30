@@ -171,9 +171,15 @@ local function mcm_get(id)
 	return defaults[id]
 end
 
+-- Native reads: r_string_ex may be memoized (USE_INI_MEMOIZE) and miss our own writes.
 local function ltx_read(sec, key)
 	if not (ini_sys and ini_sys:line_exist(sec, key)) then return nil end
-	return ini_sys:r_string_ex(sec, key)
+	local ok, v = pcall(ini_sys.r_string, ini_sys, sec, key)
+	return ok and v or nil
+end
+
+local function log(fmt, ...)
+	printf("[zbc_weapon_pos] " .. fmt, ...)
 end
 
 local function widescreen()
@@ -301,8 +307,10 @@ end
 local function apply_memory()
 	local hud, wpn, sec = active_hud()
 	if not hud then return end
-	-- The rebuild restarts the idle animation: only at the hip, idle, not aiming.
-	if weapon_state(wpn) ~= 0 or aiming() then return end
+	-- The rebuild restarts the idle animation: only at the hip, idle (0), not aiming.
+	-- An unreadable state counts as idle so a missing method can't silently block everything.
+	local st = weapon_state(wpn)
+	if (st ~= nil and st ~= 0) or aiming() then return end
 	local on = bodycam_on()
 	local key = state_key(cfg, on)
 	local id = wpn:id()
@@ -312,11 +320,13 @@ local function apply_memory()
 		obj_state[id] = key
 		return
 	end
+	local wrote = ini_state[hud] ~= key
 	if not write_ini(hud, on, key) then return end
 	if obj_state[id] == key then return end
-	if pcall(hud_adjust.remove_hud_model, sec) then
-		obj_state[id] = key
-	end
+	local ok, err = pcall(hud_adjust.remove_hud_model, sec)
+	if ok then obj_state[id] = key end
+	log("%s [%s] -> %s, ini %s, hud rebuild %s%s", sec, hud, key, wrote and "written" or "unchanged",
+		ok and "done" or "FAILED", ok and "" or (": " .. tostring(err)))
 end
 
 -- Sections this session rewrote go back to their originals (new HUD data then loads vanilla).
@@ -341,7 +351,7 @@ local function hook_wct()
 	m.reset_wpn_hud = function(sec, ...)
 		local r = orig(sec, ...)
 		if backend == "offset" and cur_target and hud_adjust and hud_adjust.set_vector then
-			local hud = sec and ini_sys:r_string_ex(sec, "hud")
+			local hud = sec and ltx_read(sec, "hud")
 			if hud == cur_target.hud then
 				local p, q = cur_target.pos, cur_target.rot
 				pcall(hud_adjust.set_vector, 0, 5, p[1], p[2], p[3])
@@ -381,6 +391,8 @@ local function actor_on_first_update()
 		printf("! [zbc_weapon_pos] no HUD offset API on these exes, weapon position off")
 		return
 	end
+	log("backend %s, enabled %s, center %.2f, lower %.3f, depth %.3f", backend, tostring(cfg.enabled),
+		cfg.center, cfg.lower, cfg.depth)
 	apply(true)
 end
 

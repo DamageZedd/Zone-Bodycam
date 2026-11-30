@@ -45,6 +45,7 @@ local function make_ini(sections, opts)
 		return nil
 	end
 	function ini:line_exist(sec, key) return lookup(sec, key) ~= nil end
+	function ini:r_string(sec, key) return lookup(sec, key) end
 	function ini:r_string_ex(sec, key) return lookup(sec, key) end
 	function ini:section_exist(sec) return sections[sec] ~= nil end
 	if not opts.no_write then
@@ -210,7 +211,7 @@ local function make_game(opts)
 	local ini = make_ini(sections, opts)
 	local g = { sections = sections, ini = ini, callbacks = {}, now = 0, bodycam = true, zoomed = false,
 		mcm = { weapon_pos = true, weapon_pos_center = 1, weapon_pos_lower = 0.05, weapon_pos_depth = 0 },
-		offset_writes = {}, vec_writes = {}, rebuilds = {}, wct_calls = 0 }
+		offset_writes = {}, vec_writes = {}, rebuilds = {}, wct_calls = 0, logs = {} }
 
 	-- weapon objects: HUD data = the ini's base offset when the data was (re)built
 	local function new_wpn(id, sec)
@@ -250,7 +251,7 @@ local function make_game(opts)
 		db = { actor = { active_item = function() return g.held end } },
 		time_global = function() return g.now end,
 		RegisterScriptCallback = function(name, fn) g.callbacks[name] = fn end,
-		printf = function() end,
+		printf = function(fmt, ...) g.logs[#g.logs + 1] = string.format(fmt, ...) end,
 	}
 	g.wp = load_wp(g.env)
 	g.wp.on_game_start()
@@ -359,6 +360,31 @@ do
 	g.callbacks.actor_on_first_update()
 	g.tick()
 	check(#g.rebuilds == 0, "bodycam off and never modified: no rebuild")
+end
+
+do
+	-- get_state missing/throwing must not block the feature (unknown counts as idle)
+	local g = make_game({})
+	g.weapons.ak.get_state = function() error("no such method") end
+	g.callbacks.actor_on_first_update()
+	check(#g.rebuilds == 1 and vnear(g.wp.parse_vec(g.weapons.ak.hud_base), { -0.068, -0.05, 0 }),
+		"unreadable weapon state still applies the pose")
+
+	-- the log says which backend ran and what each change did
+	local all = table.concat(g.logs, "\n")
+	check(all:find("[zbc_weapon_pos] backend memory", 1, true), "logs the chosen backend")
+	check(all:find("wpn_ak74 [wpn_ak74_hud] -> on|", 1, true) and all:find("hud rebuild done", 1, true),
+		"logs each applied change and the rebuild result")
+
+	-- memoized r_string_ex must not hide our own writes: reads go through r_string
+	local stale = g.ini.r_string_ex
+	g.ini.r_string_ex = function(self, s, k)
+		if k:find("zbc_wp_orig", 1, true) or k:find("base_hud_offset", 1, true) then return nil end
+		return stale(self, s, k)
+	end
+	g.bodycam = false
+	g.tick()
+	check(vnear(g.wp.parse_vec(g.weapons.ak.hud_base), { 0, 0, 0 }), "restore works with a memoized r_string_ex")
 end
 
 ---------------------------------------------------------------------------------------------------
