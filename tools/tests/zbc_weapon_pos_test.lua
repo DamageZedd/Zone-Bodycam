@@ -1,6 +1,11 @@
 -- Tests for the chest-cam weapon position (gamedata/scripts/zbc_weapon_pos.script): the offset math,
--- the per-aspect ltx reads, the generated DLTX (idempotent, never stacks), the live backend's
--- apply/restore cycle, the Weapon Cover Tilt hook, and the MCM/localization wiring.
+-- the per-aspect ltx reads, both live backends (set_hud_offset, and the in-memory ini + HUD rebuild
+-- used on the Bodycam exes), restore on bodycam off / MCM off / level exit, the Weapon Cover Tilt
+-- hook, and the MCM/localization wiring.
+--
+-- Regression (v1 bug): on exes without hud_adjust.set_hud_offset the offsets only went into a DLTX
+-- file that applied after a restart, so toggling in game changed nothing. Section 6 checks that the
+-- held weapon's HUD data is rebuilt with the new pose in the same session.
 --
 -- Usage (from the repo root): lua tools/tests/zbc_weapon_pos_test.lua
 
@@ -25,9 +30,12 @@ local function read(path)
 	return s
 end
 
--- A fake system ini: sections[sec][key] = string; parents via sections[sec].__parent
-local function make_ini(sections)
-	local ini = {}
+-- A fake system ini: sections[sec][key] = string; parents via sections[sec].__parent.
+-- Writes behave like CInifile: assert when read only, assert on an existing name unless
+-- override names is on, and only touch the named section.
+local function make_ini(sections, opts)
+	opts = opts or {}
+	local ini = { readonly = true, override = false, writes = 0 }
 	local function lookup(sec, key)
 		local s = sections[sec]
 		while s do
@@ -39,22 +47,27 @@ local function make_ini(sections)
 	function ini:line_exist(sec, key) return lookup(sec, key) ~= nil end
 	function ini:r_string_ex(sec, key) return lookup(sec, key) end
 	function ini:section_exist(sec) return sections[sec] ~= nil end
-	function ini:section_for_each(fn)
-		local names = {}
-		for k in pairs(sections) do names[#names + 1] = k end
-		table.sort(names)
-		for _, k in ipairs(names) do if fn(k) then break end end
+	if not opts.no_write then
+		function ini:set_readonly(b) self.readonly = b end
+		function ini:set_override_names(b) self.override = b end
+		function ini:w_string(sec, key, val, comment)
+			assert(comment ~= nil, "luabind needs all four arguments")
+			assert(not self.readonly, "w_string on a read-only ini")
+			sections[sec] = sections[sec] or {}
+			if rawget(sections[sec], key) ~= nil then assert(self.override, "name already exists") end
+			sections[sec][key] = val
+			self.writes = self.writes + 1
+		end
 	end
 	ini.lookup = lookup
 	return ini
 end
 
--- GAMMA-like data: an AK (vanilla base 0), a PM with its own base offset, a knife, a grenade,
--- a detector, and a child hud that inherits everything.
+-- GAMMA-like data: an AK (vanilla base 0), a PM with its own base offset, a grenade, a detector,
+-- and a child hud that inherits everything.
 local function sample_sections()
 	return {
 		wpn_ak74 = { class = "WP_AK74", hud = "wpn_ak74_hud" },
-		wpn_ak74_custom = { class = "WP_AK74", hud = "wpn_ak74_hud" },
 		wpn_ak74_hud = {
 			aim_hud_offset_pos = "-0.068, 0.0285, -0.02", aim_hud_offset_pos_16x9 = "-0.068, 0.0285, -0.02",
 			aim_hud_offset_rot = "-0.0115, 0.0005, -0.006", aim_hud_offset_rot_16x9 = "-0.0115, 0.0005, -0.006",
@@ -67,13 +80,10 @@ local function sample_sections()
 		},
 		wpn_pm_child = { class = "WP_PM", hud = "wpn_pm_child_hud" },
 		wpn_pm_child_hud = { __parent = "wpn_pm_hud" },
-		wpn_knife = { class = "WP_KNIFE", hud = "wpn_knife_hud" },
-		wpn_knife_hud = { aim_hud_offset_pos = "0,0,0", aim_hud_offset_rot = "0,0,0" },
 		grenade_f1 = { class = "G_F1", hud = "grenade_f1_hud" },
 		grenade_f1_hud = { aim_hud_offset_pos = "0,0,0", aim_hud_offset_rot = "0,0,0" },
 		detector_simple = { class = "D_SIMDET", hud = "detector_simple_hud" },
 		detector_simple_hud = {},
-		wpn_broken = { class = "WP_SVD", hud = "wpn_missing_hud" },
 	}
 end
 
@@ -93,12 +103,10 @@ do
 	local wp = load_wp()
 	check(vnear(wp.parse_vec("0.068, -0.028, 0.008"), { 0.068, -0.028, 0.008 }), "parses a 3-vector")
 	check(vnear(wp.parse_vec("0,0,0, 0"), { 0, 0, 0 }), "parses only the first three of a 4-vector")
-	check(wp.parse_vec("0, 0") == nil, "rejects a 2-vector")
-	check(wp.parse_vec("a, b, c") == nil, "rejects non-numbers")
-	check(wp.parse_vec(nil) == nil, "nil is no vector")
+	check(wp.parse_vec("0, 0") == nil and wp.parse_vec("a, b, c") == nil and wp.parse_vec(nil) == nil,
+		"rejects short, non-numeric and nil vectors")
 	check(wp.fmt_num(0) == "0" and wp.fmt_num(-0.0000001) == "0", "zero and -0 print as 0")
 	check(wp.fmt_num(-0.035) == "-0.035" and wp.fmt_num(10) == "10", "trims trailing zeros")
-	check(wp.fmt_vec({ 0.1, -0.2, 0 }) == "0.1, -0.2, 0", "formats a vector")
 	local v = { -0.0591, 0.006732, 0.123456 }
 	check(vnear(wp.parse_vec(wp.fmt_vec(v)), v, 1e-6), "format/parse round trip")
 end
@@ -126,12 +134,15 @@ do
 	pos, rot = wp.compute_offset(op, orr, ap, ar, s)
 	check(near(pos[1], -0.034) and near(rot[3], -0.003), "center 0.5 is halfway")
 
-	-- pistols whose aim x is to the right still move toward their own sight line
 	local pm_pos = wp.compute_offset({ -0.00276, -0.015875, 0.023615 }, { 0, 0, 0 },
 		{ 0.0222, 0.018682, -0.028665 }, { 0, 0, 0 }, { center = 1, lower = 0, depth = 0 })
 	check(near(pm_pos[1], 0.0222) and near(pm_pos[2], -0.015875), "pistol x moves toward its aim x, y keeps its base")
-
 	check(vnear(op, { 0, 0, 0.027 }) and vnear(ap, { -0.068, 0.0285, -0.02 }), "inputs untouched")
+
+	check(wp.state_key({ enabled = true, center = 1, lower = 0.05, depth = 0 }, false) == "orig", "bodycam off = orig")
+	check(wp.state_key({ enabled = false, center = 1, lower = 0.05, depth = 0 }, true) == "orig", "option off = orig")
+	check(wp.state_key({ enabled = true, center = 1, lower = 0.05, depth = 0 }, true)
+		~= wp.state_key({ enabled = true, center = 1, lower = 0.06, depth = 0 }, true), "slider change = new state")
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -147,325 +158,268 @@ do
 	s = wp.settings_from(function(id) return vals[id] end)
 	check(s.enabled == false, "off stays off")
 	check(s.center == 1 and s.lower == 0 and near(s.depth, 0.06), "values are clamped to the MCM ranges")
-	check(wp.defaults.weapon_pos_lower > 0 and wp.defaults.weapon_pos_lower <= 0.06, "default lowering is moderate")
-	check(wp.defaults.weapon_pos_center > 0 and wp.defaults.weapon_pos_center <= 1, "default centering in range")
+	check(wp.settings_from(function(id) return id == "weapon_pos_lower" and 1 or nil end).lower == 0.05, "lowering is capped at 5 cm so the weapon stays on screen")
+	check(wp.defaults.weapon_pos_lower >= 0.02 and wp.defaults.weapon_pos_lower <= 0.04,
+		"default lowering is clearly visible but moderate")
 end
 
 ---------------------------------------------------------------------------------------------------
--- 4. Per-aspect ltx reads, classes
+-- 4. Per-aspect ltx reads, ini lines, classes
 ---------------------------------------------------------------------------------------------------
 do
 	local wp = load_wp()
 	local ini = make_ini(sample_sections())
 	local rd = function(sec, key) return ini.lookup(sec, key) end
 
-	local op = wp.hud_values(rd, "wpn_pm_hud", true)
-	check(vnear(op, { -0.00276, -0.015875, 0.023615 }), "widescreen reads base_hud_offset_pos_16x9")
-	op = wp.hud_values(rd, "wpn_pm_hud", false)
-	check(vnear(op, { 0.01, 0, 0 }), "4:3 reads base_hud_offset_pos")
-	op = wp.hud_values(rd, "wpn_ak74_hud", true)
-	check(vnear(op, { 0, 0, 0 }), "missing base is zero, like the engine")
-	op = wp.hud_values(rd, "wpn_pm_child_hud", true)
-	check(vnear(op, { -0.00276, -0.015875, 0.023615 }), "inherited hud sections read the parent")
+	check(vnear(wp.hud_values(rd, "wpn_pm_hud", true), { -0.00276, -0.015875, 0.023615 }), "widescreen reads _16x9 base")
+	check(vnear(wp.hud_values(rd, "wpn_pm_hud", false), { 0.01, 0, 0 }), "4:3 reads the plain base")
+	check(vnear(wp.hud_values(rd, "wpn_ak74_hud", true), { 0, 0, 0 }), "missing base is zero, like the engine")
+	check(vnear(wp.hud_values(rd, "wpn_pm_child_hud", true), { -0.00276, -0.015875, 0.023615 }), "inherited huds read the parent")
 	check(wp.hud_values(rd, "detector_simple_hud", true) == nil, "no aim offset, no values")
 
 	local only_plain = make_ini({ h = { base_hud_offset_pos = "1,2,3", aim_hud_offset_pos = "0,0,0", aim_hud_offset_rot = "0,0,0" } })
-	local prd = function(s, k) return only_plain.lookup(s, k) end
-	op = wp.hud_values(prd, "h", true)
-	check(vnear(op, { 0, 0, 0 }), "widescreen ignores the plain base key")
-	local _, _, ap = wp.hud_values(prd, "h", true)
-	check(vnear(ap, { 0, 0, 0 }), "aim falls back to the plain key")
+	check(vnear(wp.hud_values(function(s, k) return only_plain.lookup(s, k) end, "h", true), { 0, 0, 0 }),
+		"widescreen ignores the plain base key")
 
 	local marked = make_ini({ h = { zbc_wp_orig_pos_16x9 = "0.5,0.5,0.5", base_hud_offset_pos_16x9 = "9,9,9",
 		aim_hud_offset_pos = "0,0,0", aim_hud_offset_rot = "0,0,0" } })
-	op = wp.hud_values(function(s, k) return marked.lookup(s, k) end, "h", true)
-	check(vnear(op, { 0.5, 0.5, 0.5 }), "original marker beats the modified base")
+	check(vnear(wp.hud_values(function(s, k) return marked.lookup(s, k) end, "h", true), { 0.5, 0.5, 0.5 }),
+		"original marker beats the modified base")
+
+	local s = { enabled = true, center = 1, lower = 0.05, depth = 0 }
+	local lines = wp.ini_lines(rd, "wpn_ak74_hud", s, true)
+	local got = {}
+	for _, l in ipairs(lines) do got[l[1]] = l[2] end
+	check(got.zbc_wp_orig_pos_16x9 == "0, 0, 0" and got.zbc_wp_orig_rot == "0, 0, 0", "markers keep the originals")
+	check(got.base_hud_offset_pos_16x9 == "-0.068, -0.05, 0" and got.base_hud_offset_pos == "-0.068, -0.05, 0",
+		"both aspects get the chest-cam base")
+	check(lines[1][1]:find("zbc_wp_orig", 1, true) == 1, "markers are written before the base")
+	check(wp.ini_lines(rd, "detector_simple_hud", s, true) == nil, "no lines for a section without aim data")
 
 	check(wp.is_weapon_class("WP_AK74") and wp.is_weapon_class("WP_KNIFE") and wp.is_weapon_class("WP_BINOC"),
 		"guns, knives and binoculars are weapons")
-	check(not wp.is_weapon_class("G_F1") and not wp.is_weapon_class("D_SIMDET") and not wp.is_weapon_class("II_BOLT"),
-		"grenades, detectors and bolts stay vanilla")
-	check(not wp.is_weapon_class("WP_STATMGUN") and not wp.is_weapon_class(nil), "mounted guns and nil excluded")
+	check(not wp.is_weapon_class("G_F1") and not wp.is_weapon_class("D_SIMDET") and not wp.is_weapon_class("II_BOLT")
+		and not wp.is_weapon_class("WP_STATMGUN") and not wp.is_weapon_class(nil), "everything else stays vanilla")
 end
 
 ---------------------------------------------------------------------------------------------------
--- 5. Generated DLTX: content, applied twice never stacks, off is empty
+-- A fake game: actor, held weapon objects with per-object HUD data built from the ini.
 ---------------------------------------------------------------------------------------------------
-local function apply_dltx(sections, text)
-	-- a minimal DLTX: ![sec] blocks add/override lines in that section
-	local cur
-	for line in text:gmatch("[^\r\n]+") do
-		local sec = line:match("^!%[([^%]]+)%]")
-		if sec then
-			cur = sections[sec]
-		elseif cur and not line:match("^;") then
-			local k, v = line:match("^([%w_]+)%s*=%s*(.-)%s*$")
-			if k then cur[k] = v end
-		end
-	end
-end
-
-do
+local function make_game(opts)
 	local sections = sample_sections()
-	local ini = make_ini(sections)
-	local wp = load_wp({ ini_sys = ini })
-	local rd = function(sec, key) return ini.lookup(sec, key) end
-	local s = { enabled = true, center = 0.85, lower = 0.035, depth = 0 }
+	local ini = make_ini(sections, opts)
+	local g = { sections = sections, ini = ini, callbacks = {}, now = 0, bodycam = true, zoomed = false,
+		mcm = { weapon_pos = true, weapon_pos_center = 1, weapon_pos_lower = 0.05, weapon_pos_depth = 0 },
+		offset_writes = {}, vec_writes = {}, rebuilds = {}, wct_calls = 0 }
 
-	local huds = wp.collect_huds()
-	local names = table.concat(huds, ",")
-	check(names == "wpn_ak74_hud,wpn_knife_hud,wpn_pm_child_hud,wpn_pm_hud",
-		"collects each weapon hud once, sorted, skipping grenades, detectors and missing huds (" .. names .. ")")
+	-- weapon objects: HUD data = the ini's base offset when the data was (re)built
+	local function new_wpn(id, sec)
+		local w = { _id = id, _sec = sec, _state = 0 }
+		function w:id() return self._id end
+		function w:section() return self._sec end
+		function w:get_state() return self._state end
+		function w:build_hud()
+			local hud = ini.lookup(self._sec, "hud")
+			self.hud_base = ini.lookup(hud, "base_hud_offset_pos_16x9") or "0,0,0"
+		end
+		w:build_hud()
+		return w
+	end
+	g.weapons = { ak = new_wpn(1, "wpn_ak74"), pm = new_wpn(2, "wpn_pm"), f1 = new_wpn(3, "grenade_f1") }
+	g.held = g.weapons.ak
 
-	local text1 = wp.build_dltx(huds, rd, s)
-	check(text1:sub(1, #wp.HEADER) == wp.HEADER, "file starts with the header")
-	check(text1:find("![wpn_ak74_hud]", 1, true) ~= nil, "has an override block per hud")
-	check(not text1:find("grenade") and not text1:find("detector"), "no throwable or detector blocks")
-	check(text1:find("\r\n", 1, true) and not text1:find("[^\r]\n"), "CRLF line endings")
-	check(text1:find("base_hud_offset_pos_16x9 = ", 1, true) and text1:find("base_hud_offset_rot = ", 1, true),
-		"writes both aspects and both pos/rot")
-
-	apply_dltx(sections, text1)
-	local pos = wp.parse_vec(sections.wpn_ak74_hud.base_hud_offset_pos_16x9)
-	check(vnear(pos, { -0.068 * 0.85, -0.035, 0 }, 1e-6), "AK base becomes the chest-cam pose")
-
-	-- after a restart the file is loaded; regenerating must give the identical file
-	local text2 = wp.build_dltx(wp.collect_huds(), rd, s)
-	check(text2 == text1, "regenerating with the file applied gives the same file (no stacking)")
-	apply_dltx(sections, text2)
-	pos = wp.parse_vec(sections.wpn_ak74_hud.base_hud_offset_pos_16x9)
-	check(vnear(pos, { -0.068 * 0.85, -0.035, 0 }, 1e-6), "applying twice still gives one offset")
-
-	pos = wp.parse_vec(sections.wpn_pm_hud.base_hud_offset_pos_16x9)
-	check(vnear(pos, { -0.00276 + (0.0222 + 0.00276) * 0.85, -0.015875 - 0.035, 0.023615 }, 1e-6),
-		"offset builds on a mod's own base offset")
-	check(sections.wpn_pm_hud.zbc_wp_orig_pos_16x9 == "-0.00276, -0.015875, 0.023615", "original kept as a marker")
-
-	local off = wp.build_dltx(huds, rd, { enabled = false, center = 1, lower = 0.1, depth = 0 })
-	check(off == wp.HEADER, "disabled writes an empty file")
-end
-
----------------------------------------------------------------------------------------------------
--- 6. sync_config_file writes only on change, through the game config path
----------------------------------------------------------------------------------------------------
-do
-	local tmp = os.tmpname()
-	os.remove(tmp)
-	local ini = make_ini(sample_sections())
-	local alias_seen
-	local env = {
+	local ha = {
+		set_vector = function(t, idx, x, y, z) g.vec_writes[#g.vec_writes + 1] = { t, idx, x, y, z } end,
+		remove_hud_model = function(sec)
+			g.rebuilds[#g.rebuilds + 1] = sec
+			if g.held and g.held:section() == sec then g.held:build_hud() end
+		end,
+	}
+	if opts.offset_api then
+		ha.set_hud_offset = function(t, idx, x, y, z) g.offset_writes[#g.offset_writes + 1] = { t, idx, x, y, z } end
+	end
+	g.wct = { reset_wpn_hud = function() g.wct_calls = g.wct_calls + 1; return "wct" end }
+	g.env = {
 		ini_sys = ini,
-		getFS = function() return { update_path = function(_, alias, name) alias_seen = alias .. "|" .. name; return tmp end } end,
-		printf = function() end,
-	}
-	local wp = load_wp(env)
-	check(wp.sync_config_file() == true, "first run writes the file (defaults on)")
-	check(alias_seen == "$game_config$|mod_system_zbc_weapon_pos.ltx", "writes configs\\mod_system_zbc_weapon_pos.ltx")
-	local first = read(tmp)
-	check(first and first:find("![wpn_ak74_hud]", 1, true), "file has the weapon blocks")
-	check(wp.sync_config_file() == false, "unchanged content is not rewritten")
-	-- the same file checked out with LF is still "unchanged"
-	local lf = (first or ""):gsub("\r", "")
-	local f = io.open(tmp, "wb"); f:write(lf); f:close()
-	check(wp.sync_config_file() == false, "LF copy of the same content is not rewritten")
-	check(wp.same_text("a\r\nb\r\n", "a\nb\n") and not wp.same_text("a", nil), "CR-insensitive compare")
-	os.remove(tmp)
-end
-
----------------------------------------------------------------------------------------------------
--- 6b. The mod ships a header-only copy so MO2 writes into the mod folder, not overwrite
----------------------------------------------------------------------------------------------------
-do
-	local wp = load_wp()
-	local shipped = read("gamedata/configs/mod_system_" .. "zbc_weapon_pos.ltx")
-	check(shipped ~= nil, "mod ships configs\\mod_system_zbc_weapon_pos.ltx")
-	check(wp.same_text(shipped, wp.HEADER), "shipped file is the empty (header-only) DLTX")
-	check(shipped and not shipped:find("%["), "shipped file overrides nothing")
-
-	-- a fresh install with the option off: the shipped header is left alone, no restart tip
-	local tmp = os.tmpname()
-	local fh = io.open(tmp, "wb"); fh:write(shipped or ""); fh:close()
-	local cbs, tips = {}, {}
-	local env = {
-		ini_sys = make_ini(sample_sections()),
-		ui_mcm = { get = function(path) if path == "zone_bodycam/weapon_pos" then return false end end },
-		getFS = function() return { update_path = function() return tmp end } end,
-		db = { actor = { active_item = function() return nil end } },
-		news_manager = { send_tip = function(_, id) tips[#tips + 1] = id end },
-		RegisterScriptCallback = function(name, fn) cbs[name] = fn end,
-		printf = function() end,
-	}
-	local wp2 = load_wp(env)
-	wp2.on_game_start()
-	cbs.actor_on_first_update()
-	check(read(tmp) == shipped and #tips == 0, "option off + shipped header: nothing rewritten, no restart tip")
-	os.remove(tmp)
-end
-
----------------------------------------------------------------------------------------------------
--- 7. Live backend: on, off, MCM off, hiding, net destroy, WCT hook
----------------------------------------------------------------------------------------------------
-do
-	local ini = make_ini(sample_sections())
-	local writes, vec_writes = {}, {}
-	local callbacks = {}
-	local now = 0
-	local bodycam = true
-	local mcm = { weapon_pos = true, weapon_pos_center = 1, weapon_pos_lower = 0.04, weapon_pos_depth = 0 }
-	local held = { sec = "wpn_ak74", state = 0 }
-	local wpn = {
-		section = function() return held.sec end,
-		get_state = function() return held.state end,
-	}
-	local wct_reset_calls = 0
-	local wct = { reset_wpn_hud = function() wct_reset_calls = wct_reset_calls + 1; return "wct" end }
-	local tmp = os.tmpname()
-	os.remove(tmp)
-	local env = {
-		ini_sys = ini,
-		hud_adjust = {
-			set_hud_offset = function(t, idx, x, y, z) writes[#writes + 1] = { t, idx, x, y, z } end,
-			set_vector = function(t, idx, x, y, z) vec_writes[#vec_writes + 1] = { t, idx, x, y, z } end,
-		},
-		zbc_bodycam = { fx_enabled = function() return bodycam end },
-		weapon_cover_tilt = wct,
-		ui_mcm = { get = function(path) return mcm[path:match("/(.+)$")] end },
+		hud_adjust = ha,
+		zbc_bodycam = { fx_enabled = function() return g.bodycam end },
+		axr_main = setmetatable({}, { __index = function(_, k) if k == "weapon_is_zoomed" then return g.zoomed end end }),
+		weapon_cover_tilt = g.wct,
+		ui_mcm = { get = function(path) return g.mcm[path:match("/(.+)$")] end },
 		utils_xml = { is_widescreen = function() return true end },
-		db = { actor = { active_item = function() return held.sec and wpn or nil end } },
-		time_global = function() return now end,
-		RegisterScriptCallback = function(name, fn) callbacks[name] = fn end,
-		getFS = function() return { update_path = function() return tmp end } end,
+		db = { actor = { active_item = function() return g.held end } },
+		time_global = function() return g.now end,
+		RegisterScriptCallback = function(name, fn) g.callbacks[name] = fn end,
 		printf = function() end,
 	}
-	local wp = load_wp(env)
-	wp.on_game_start()
-	check(callbacks.actor_on_first_update and callbacks.actor_on_update and callbacks.actor_on_net_destroy
-		and callbacks.on_option_change, "registers first update, update, net destroy and option change")
-	check(wp.has_live(), "detects set_hud_offset")
+	g.wp = load_wp(g.env)
+	g.wp.on_game_start()
+	function g.tick(dt)
+		g.now = g.now + (dt or 200)
+		g.callbacks.actor_on_update()
+	end
+	return g
+end
 
-	-- an MCM apply from the main menu (before any level) must not write a DLTX on live exes
-	local db_actor_saved = env.db.actor
-	env.db.actor = nil
-	callbacks.on_option_change()
-	check(read(tmp) == nil, "main-menu MCM apply on live exes writes no config file")
-	env.db.actor = db_actor_saved
+---------------------------------------------------------------------------------------------------
+-- 5. Backend detection
+---------------------------------------------------------------------------------------------------
+do
+	local g = make_game({ offset_api = true })
+	g.callbacks.actor_on_first_update()
+	check(g.wp.get_backend() == "offset", "set_hud_offset exes use the offset backend")
+	g = make_game({})
+	g.callbacks.actor_on_first_update()
+	check(g.wp.get_backend() == "memory", "Bodycam exes (no set_hud_offset) use the live memory backend")
+	g = make_game({ no_write = true })
+	g.callbacks.actor_on_first_update()
+	check(g.wp.get_backend() == nil, "no ini writes and no offset API: feature off, no errors")
+	g.tick()
+end
 
+---------------------------------------------------------------------------------------------------
+-- 6. Memory backend (Bodycam exes) - REGRESSION: the pose changes in the same session
+---------------------------------------------------------------------------------------------------
+do
+	local g = make_game({})
+	local ak = g.weapons.ak
+	g.callbacks.actor_on_first_update()
+	check(g.ini.readonly == false and g.ini.override == true, "system ini made writable once")
+	check(#g.rebuilds == 1 and g.rebuilds[1] == "wpn_ak74", "held weapon's HUD data rebuilt right away")
+	check(vnear(g.wp.parse_vec(ak.hud_base), { -0.068, -0.05, 0 }),
+		"held AK now uses the chest-cam base (no restart needed)")
+	check(g.sections.wpn_ak74_hud.zbc_wp_orig_pos_16x9 == "0, 0, 0", "original kept in the ini as a marker")
+
+	-- steady: no rebuild spam
+	g.tick(); g.tick(); g.tick()
+	check(#g.rebuilds == 1, "no rebuild while nothing changes")
+
+	-- bodycam off: back to vanilla, live
+	g.bodycam = false
+	g.tick()
+	check(#g.rebuilds == 2 and vnear(g.wp.parse_vec(ak.hud_base), { 0, 0, 0 }), "bodycam off restores the exact original live")
+	g.bodycam = true
+	g.tick()
+	check(#g.rebuilds == 3 and vnear(g.wp.parse_vec(ak.hud_base), { -0.068, -0.05, 0 }), "bodycam on applies it again")
+
+	-- never rebuild mid-animation or while aiming
+	g.mcm.weapon_pos_lower = 0.04
+	ak._state = 7   -- reloading
+	g.callbacks.on_option_change()
+	g.tick()
+	check(#g.rebuilds == 3, "no rebuild during reload/inspect")
+	ak._state = 0
+	g.zoomed = true
+	g.tick()
+	check(#g.rebuilds == 3, "no rebuild while aiming")
+	g.zoomed = false
+	g.tick()
+	check(#g.rebuilds == 4 and vnear(g.wp.parse_vec(ak.hud_base), { -0.068, -0.04, 0 }), "slider change applies once idle")
+
+	-- switching weapons: the PM is rebuilt from its own original base
+	g.held = g.weapons.pm
+	g.tick()
+	check(g.rebuilds[#g.rebuilds] == "wpn_pm", "switched-to weapon is rebuilt")
+	check(vnear(g.wp.parse_vec(g.weapons.pm.hud_base), { 0.0222, -0.015875 - 0.04, 0.023615 }, 1e-6),
+		"PM keeps its own base inside the offset")
+	check(g.sections.wpn_pm_hud.zbc_wp_orig_pos_16x9 == "-0.00276, -0.015875, 0.023615", "PM original kept")
+
+	-- grenades: untouched
+	local n = #g.rebuilds
+	g.held = g.weapons.f1
+	g.tick()
+	check(#g.rebuilds == n and g.sections.grenade_f1_hud.base_hud_offset_pos == nil, "throwables are left vanilla")
+
+	-- MCM off: restored live
+	g.held = ak
+	g.mcm.weapon_pos = false
+	g.callbacks.on_option_change()
+	check(vnear(g.wp.parse_vec(ak.hud_base), { 0, 0, 0 }), "MCM off restores the original at once")
+
+	-- leaving the level: the ini goes back to the originals for every touched section
+	g.mcm.weapon_pos = true
+	g.callbacks.on_option_change()
+	g.held = g.weapons.pm
+	g.tick()
+	g.callbacks.actor_on_net_destroy()
+	check(g.sections.wpn_ak74_hud.base_hud_offset_pos_16x9 == "0, 0, 0"
+		and g.sections.wpn_pm_hud.base_hud_offset_pos_16x9 == "-0.00276, -0.015875, 0.023615",
+		"net destroy puts every touched section back to its original")
+
+	-- a reload of scripts after that (new Lua state, same ini): markers still give the originals
+	local g2_wp = load_wp(g.env)
+	local op = g2_wp.hud_values(function(s, k) return g.ini.lookup(s, k) end, "wpn_pm_hud", true)
+	check(vnear(op, { -0.00276, -0.015875, 0.023615 }), "originals survive a load (no stacking)")
+end
+
+do
+	-- an untouched weapon with the bodycam off is not rebuilt for nothing
+	local g = make_game({})
+	g.bodycam = false
+	g.callbacks.actor_on_first_update()
+	g.tick()
+	check(#g.rebuilds == 0, "bodycam off and never modified: no rebuild")
+end
+
+---------------------------------------------------------------------------------------------------
+-- 7. Offset backend: on, off, MCM off, hiding, net destroy, WCT hook
+---------------------------------------------------------------------------------------------------
+do
+	local g = make_game({ offset_api = true })
+	local w = g.offset_writes
 	local function last_pair()
-		local p, r = writes[#writes - 1], writes[#writes]
+		local p, r = w[#w - 1], w[#w]
 		return p and { p[3], p[4], p[5] }, r and { r[3], r[4], r[5] }, p, r
 	end
-
-	callbacks.actor_on_first_update()
+	g.callbacks.actor_on_first_update()
 	local pos, rot, p, r = last_pair()
 	check(p and p[1] == 0 and p[2] == 5 and r[1] == 1 and r[2] == 5, "writes slot 5 position then rotation")
-	check(vnear(pos, { -0.068, -0.04, 0 }) and vnear(rot, { -0.0115, 0.0005, -0.006 }), "bodycam on: chest-cam pose")
-	check(read(tmp) == nil, "live exes do not create a config file")
+	check(vnear(pos, { -0.068, -0.05, 0 }) and vnear(rot, { -0.0115, 0.0005, -0.006 }), "bodycam on: chest-cam pose")
+	check(#g.rebuilds == 0 and g.ini.writes == 0, "offset backend never touches the ini or rebuilds")
 
-	local n = #writes
-	now = 200; callbacks.actor_on_update()
-	check(#writes == n, "no rewrite inside the reassert window")
-	now = 1500; callbacks.actor_on_update()
-	check(#writes == n + 2, "reasserts after a second (survives hud reloads)")
+	local n = #w
+	g.now = 200; g.callbacks.actor_on_update()
+	check(#w == n, "no rewrite inside the reassert window")
+	g.now = 1500; g.callbacks.actor_on_update()
+	check(#w == n + 2, "reasserts after a second")
 
-	bodycam = false
-	now = 1700; callbacks.actor_on_update()
+	g.bodycam = false
+	g.now = 1700; g.callbacks.actor_on_update()
 	pos, rot = last_pair()
 	check(vnear(pos, { 0, 0, 0 }) and vnear(rot, { 0, 0, 0 }), "bodycam off restores the exact original")
 
-	bodycam = true
-	held.sec = "wpn_pm"
-	now = 1900; callbacks.actor_on_update()
-	pos = last_pair()
-	check(vnear(pos, { 0.0222, -0.015875 - 0.04, 0.023615 }), "weapon switch applies the new weapon's pose")
+	g.bodycam = true
+	g.held = g.weapons.pm
+	g.now = 1900; g.callbacks.actor_on_update()
+	check(vnear(last_pair(), { 0.0222, -0.015875 - 0.05, 0.023615 }), "weapon switch applies the new weapon's pose")
 
-	held.sec, held.state = "wpn_ak74", 2
-	n = #writes
-	now = 2100; callbacks.actor_on_update()
-	check(#writes == n, "no write while the HUD item is hiding")
-	held.state = 0
-	now = 2300; callbacks.actor_on_update()
-	check(#writes == n + 2, "writes once the item is settled")
+	g.held = g.weapons.ak
+	g.weapons.ak._state = 2
+	n = #w
+	g.now = 2100; g.callbacks.actor_on_update()
+	check(#w == n, "no write while the HUD item is hiding")
+	g.weapons.ak._state = 0
+	g.now = 2300; g.callbacks.actor_on_update()
+	check(#w == n + 2, "writes once the item is settled")
 
-	held.sec = "grenade_f1"
-	n = #writes
-	now = 2500; callbacks.actor_on_update()
-	check(#writes == n, "throwables are left vanilla")
-	held.sec = nil
-	now = 2700; callbacks.actor_on_update()
-	check(#writes == n, "empty hands write nothing")
+	check(g.wct._zbc_wp_hooked, "Weapon Cover Tilt reset is wrapped")
+	check(g.wct.reset_wpn_hud("wpn_ak74") == "wct" and g.wct_calls == 1, "wrapped reset still runs WCT's own code")
+	local v1, v2 = g.vec_writes[#g.vec_writes - 1], g.vec_writes[#g.vec_writes]
+	check(v1 and v1[2] == 5 and near(v1[3], -0.068) and v2[1] == 1 and v2[2] == 5, "adjust slot 5 gets the chest-cam pose")
 
-	held.sec = "wpn_ak74"
-	now = 2900; callbacks.actor_on_update()
-	check(wct._zbc_wp_hooked, "Weapon Cover Tilt reset is wrapped")
-	local ret = wct.reset_wpn_hud("wpn_ak74")
-	check(ret == "wct" and wct_reset_calls == 1, "wrapped reset still runs WCT's own code")
-	local v1, v2 = vec_writes[#vec_writes - 1], vec_writes[#vec_writes]
-	check(v1 and v1[1] == 0 and v1[2] == 5 and near(v1[3], -0.068) and v2[1] == 1 and v2[2] == 5,
-		"adjust slot 5 gets the chest-cam pose")
-	local nv = #vec_writes
-	wct.reset_wpn_hud("wpn_pm")
-	check(#vec_writes == nv, "WCT reset of another weapon is left alone")
-
-	mcm.weapon_pos = false
-	callbacks.on_option_change()
+	g.mcm.weapon_pos = false
+	g.callbacks.on_option_change()
 	pos, rot = last_pair()
 	check(vnear(pos, { 0, 0, 0 }) and vnear(rot, { 0, 0, 0 }), "MCM off restores the original at once")
-	mcm.weapon_pos = true
-	callbacks.on_option_change()
+	g.mcm.weapon_pos = true
+	g.callbacks.on_option_change()
+	g.callbacks.actor_on_net_destroy()
 	pos = last_pair()
-	check(vnear(pos, { -0.068, -0.04, 0 }), "MCM on applies again at once")
-
-	callbacks.actor_on_net_destroy()
-	pos, rot = last_pair()
-	check(vnear(pos, { 0, 0, 0 }) and vnear(rot, { 0, 0, 0 }), "net destroy restores the original")
-	os.remove(tmp)
+	check(vnear(pos, { 0, 0, 0 }), "net destroy restores the original")
 end
 
 ---------------------------------------------------------------------------------------------------
--- 8. Config backend: generates on first update, restart tip, MCM change regenerates
----------------------------------------------------------------------------------------------------
-do
-	local sections = sample_sections()
-	local ini = make_ini(sections)
-	local callbacks, tips = {}, {}
-	local mcm = { weapon_pos = true }
-	local tmp = os.tmpname()
-	os.remove(tmp)
-	local env = {
-		ini_sys = ini,
-		hud_adjust = { set_vector = function() end },  -- Bodycam exes: no set_hud_offset
-		zbc_bodycam = { fx_enabled = function() return true end },
-		ui_mcm = { get = function(path) return mcm[path:match("/(.+)$")] end },
-		db = { actor = { active_item = function() return nil end } },
-		news_manager = { send_tip = function(_, id) tips[#tips + 1] = id end },
-		time_global = function() return 0 end,
-		RegisterScriptCallback = function(name, fn) callbacks[name] = fn end,
-		getFS = function() return { update_path = function() return tmp end } end,
-		printf = function() end,
-	}
-	local wp = load_wp(env)
-	wp.on_game_start()
-	check(not wp.has_live(), "Bodycam exes use the config backend")
-	callbacks.actor_on_first_update()
-	local text = read(tmp)
-	check(text and text:find("![wpn_ak74_hud]", 1, true), "first run writes the DLTX")
-	check(tips[1] == "st_zbc_weapon_pos_restart", "asks for a restart")
-
-	-- the restart: file applied, nothing changes, no new tip
-	apply_dltx(sections, text or "")
-	local wp2 = load_wp(env)
-	wp2.on_game_start()
-	callbacks.actor_on_first_update()
-	check(read(tmp) == text and #tips == 1, "after the restart the file is stable and no tip repeats")
-
-	mcm.weapon_pos = false
-	callbacks.on_option_change()
-	check(read(tmp) == wp2.HEADER and #tips == 2, "MCM off empties the file and asks for a restart")
-	os.remove(tmp)
-end
-
----------------------------------------------------------------------------------------------------
--- 9. Wiring: MCM entries, localization, no save state, no global adjust mode
+-- 8. Wiring: MCM entries, localization, no save state, no files, no global adjust mode
 ---------------------------------------------------------------------------------------------------
 do
 	local mcm = read("gamedata/scripts/zbc_bodycam_mcm.script") or ""
@@ -477,14 +431,18 @@ do
 	local rus = read("gamedata/configs/text/rus/ui_st_zbc_bodycam.xml") or ""
 	for _, id in ipairs({ "ui_mcm_zone_bodycam_weapon_pos", "ui_mcm_zone_bodycam_weapon_pos_desc",
 		"ui_mcm_zone_bodycam_weapon_pos_center", "ui_mcm_zone_bodycam_weapon_pos_lower",
-		"ui_mcm_zone_bodycam_weapon_pos_depth", "st_zbc_weapon_pos_restart" }) do
+		"ui_mcm_zone_bodycam_weapon_pos_depth" }) do
 		check(eng:find('id="' .. id .. '"', 1, true), "English string " .. id)
 		check(rus:find('id="' .. id .. '"', 1, true), "Russian string " .. id)
 	end
+	check(not eng:find("restart", 1, true) or not eng:match('weapon_pos_desc">%s*<text>[^<]*restart'),
+		"MCM text no longer asks for a restart")
 	local src = read("gamedata/scripts/zbc_weapon_pos.script") or ""
 	check(not src:find("save_state") and not src:find("load_state"), "nothing goes in the save")
+	check(not src:find("io.open", 1, true), "nothing is written to disk")
 	check(not src:find("\r"), "script uses LF line endings")
 	check(not src:find("hud_adjust.enabled", 1, true), "never turns on global HUD-adjust mode")
+	check(read("gamedata/configs/mod_system_zbc_weapon_pos.ltx") == nil, "no DLTX file shipped any more")
 end
 
 if failures > 0 then

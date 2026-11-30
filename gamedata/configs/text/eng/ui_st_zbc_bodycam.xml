@@ -703,7 +703,7 @@
     <text>Chest-cam weapon position</text>
   </string>
   <string id="ui_mcm_zone_bodycam_weapon_pos_desc">
-    <text>Holds every gun, knife and binoculars lower and more centered, as a chest-mounted camera sees it. Works with every weapon automatically. Aiming stays vanilla. On newer exes it follows the bodycam live; on the Bodycam exes it writes a config file and needs a game restart.</text>
+    <text>Holds every gun, knife and binoculars lower and more centered, as a chest-mounted camera sees it, while the bodycam records. Works with every weapon automatically. Aiming stays vanilla. Grenades and detectors are not moved.</text>
   </string>
   <string id="ui_mcm_zone_bodycam_weapon_pos_center">
     <text>Centering</text>
@@ -722,8 +722,5 @@
   </string>
   <string id="ui_mcm_zone_bodycam_weapon_pos_depth_desc">
     <text>Pushes the weapon away from (+) or toward (-) the camera, in metres.</text>
-  </string>
-  <string id="st_zbc_weapon_pos_restart">
-    <text>Zone Bodycam: weapon position updated. Restart the game to apply it.</text>
   </string>
 </string_table>

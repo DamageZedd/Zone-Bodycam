@@ -142,7 +142,7 @@ function on_mcm_load()
 			{ id = "hdr_weapon_pos",    type = "line" },
 			{ id = "weapon_pos",        type = "check", val = 1, def = dw("weapon_pos") },
 			{ id = "weapon_pos_center", type = "track", val = 2, min = 0,     max = 1,    step = 0.05,  def = dw("weapon_pos_center") },
-			{ id = "weapon_pos_lower",  type = "track", val = 2, min = 0,     max = 0.12, step = 0.005, def = dw("weapon_pos_lower") },
+			{ id = "weapon_pos_lower",  type = "track", val = 2, min = 0,     max = 0.05, step = 0.0025, def = dw("weapon_pos_lower") },
 			{ id = "weapon_pos_depth",  type = "track", val = 2, min = -0.06, max = 0.06, step = 0.005, def = dw("weapon_pos_depth") },
 		},
 	}
